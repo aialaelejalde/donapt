@@ -1,0 +1,4 @@
+/*
+Manages navigation between screens and confirmation
+dialogs when leaving the assessment process.
+*/

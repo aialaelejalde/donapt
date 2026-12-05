@@ -1,0 +1,37 @@
+# Specifies files and directories excluded from version control.
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Testing and development caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Temporary files and logs
+temp/
+tmp/
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
