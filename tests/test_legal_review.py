@@ -6,10 +6,11 @@ from unittest.mock import Mock
 import pymupdf
 import pytest
 
+from backend.integrations import pdf_extraction
+from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.public_web import PageResponse
-from backend.legal_review import collector, interpreter, pdf_extraction
+from backend.legal_review import collector, interpreter
 from backend.legal_review.collector import collect_legal_information
-from backend.legal_review.pdf_extraction import extract_pdf_pages
 from backend.legal_review.validator import OPERATIONS, validate_assessment
 
 
@@ -464,10 +465,21 @@ def test_pdf_interpreter_reviews_all_pages_and_web_sources_once(
     })
 
     monkeypatch.setattr(interpreter, "create_response", respond)
+    extracted = []
+
+    def record_extraction(pdf):
+        pages = extract_pdf_pages(pdf)
+        extracted.append(pages)
+        return pages
+
+    extract = Mock(side_effect=record_extraction)
+    monkeypatch.setattr(interpreter, "extract_pdf_pages", extract)
     review = interpreter.interpret_pdf_review(web_review, DOCUMENT, legal_pdf)
 
+    extract.assert_called_once_with(legal_pdf)
     assert review.decision == expected
     assert review.operations == (rows if page == 3 else None)
+    assert review.pages is (extracted[0] if expected == "authorized" else None)
     respond.assert_called_once()
     request = respond.call_args.args[0]
     assert not request.get("tools")
@@ -518,3 +530,4 @@ def test_pdf_interpreter_stops_before_gpt_when_review_cannot_proceed(
     assert review.decision == expected
     assert review.error == error
     assert review.operations is None
+    assert review.pages is None

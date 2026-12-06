@@ -1,4 +1,4 @@
-"""Extracts text from PDF documents for legal review."""
+"""Extracts text from PDF documents."""
 
 from math import ceil, sqrt
 from time import monotonic

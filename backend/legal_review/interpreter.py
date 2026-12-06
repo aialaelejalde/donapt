@@ -8,9 +8,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from backend.integrations.openai import create_response
+from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
-from backend.legal_review.pdf_extraction import extract_pdf_pages
 from backend.legal_review.validator import OPERATIONS, STATUSES, validate_assessment
 from backend.settings import (
     LEGAL_MAX_OUTPUT_TOKENS,
@@ -26,7 +26,6 @@ _PDF_PROMPT = _WEB_PROMPT.with_name("legal_review_pdf.txt")
 
 @dataclass(frozen=True)
 class WebReview:
-    """Keep the web decision, validated operations, and sources for the PDF review."""
 
     decision: str
     operations: list[dict] | None
@@ -36,11 +35,11 @@ class WebReview:
 
 @dataclass(frozen=True)
 class PdfReview:
-    """Keep the final decision and the validated operations from the internal review."""
-
+    
     decision: str
     operations: list[dict] | None = None
     error: str | None = None
+    pages: list[dict] | None = None
 
 
 def interpret_web_review(primary_url: str | None, document_url: str) -> WebReview:
@@ -191,7 +190,8 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             decide_pdf_review(web_decision, None, pdf_text_available=True),
             error=str(error),
         )
-    return PdfReview(decide_pdf_review(web_decision, operations, pdf_text_available=True), operations)
+    decision = decide_pdf_review(web_decision, operations, pdf_text_available=True)
+    return PdfReview(decision, operations, pages=extracted if decision == "authorized" else None)
 
 
 def _strict_object(properties: dict) -> dict:

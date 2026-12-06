@@ -10,6 +10,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
+from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.public_web import (
     PublicWeb,
     UnsafeAddress,
@@ -18,7 +19,6 @@ from backend.integrations.public_web import (
     page_url,
     validated_https_hostname,
 )
-from backend.legal_review.pdf_extraction import extract_pdf_pages
 from backend.settings import LEGAL_MAX_LEVELS, LEGAL_MAX_PAGES, WEB_REQUEST_TIMEOUT
 
 

@@ -20,14 +20,15 @@ def phases(monkeypatch):
     phases = Mock()
     phases.web.return_value = WebReview("internal_review_required", [], {})
     phases.download.return_value = PageResponse(DOWNLOAD_URL, pdf=PDF)
-    phases.internal.return_value = PdfReview("authorized", [])
     monkeypatch.setattr(run, "interpret_web_review", phases.web)
     monkeypatch.setattr(run, "download_pdf", phases.download)
     monkeypatch.setattr(run, "interpret_pdf_review", phases.internal)
     return phases
 
 
-def test_authorized_candidate_reuses_downloaded_bytes_in_order(phases):
+def test_authorized_candidate_reuses_downloaded_bytes_and_page_records_in_order(phases):
+    pages = [{"page": 1, "text": "Manual", "origin": "native", "error": None}]
+    phases.internal.return_value = PdfReview("authorized", [], pages=pages)
     result = run.run_legal_review(DOCUMENT, PRIMARY)
 
     assert phases.mock_calls == [
@@ -40,6 +41,7 @@ def test_authorized_candidate_reuses_downloaded_bytes_in_order(phases):
     assert result.decision == "authorized"
     assert result.pdf is PDF
     assert result.pdf_review is phases.internal.return_value
+    assert result.pdf_review.pages is pages
 
 
 @pytest.mark.parametrize(("decision", "error"), [
@@ -84,7 +86,7 @@ def test_failed_or_mismatched_download_stops_before_internal_review(phases, resp
     ("verification_incomplete", "pdf_extraction_incomplete"),
     ("technical_unavailable", "no_readable_text"),
 ])
-def test_unfavorable_internal_review_does_not_return_pdf(phases, decision, error):
+def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decision, error):
     phases.internal.return_value = PdfReview(decision, error=error)
 
     result = run.run_legal_review(DOCUMENT, PRIMARY)
@@ -93,3 +95,4 @@ def test_unfavorable_internal_review_does_not_return_pdf(phases, decision, error
     assert result.pdf_review is phases.internal.return_value
     assert result.pdf_review.error == error
     assert result.pdf is None
+    assert result.pdf_review.pages is None
