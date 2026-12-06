@@ -1,1 +1,29 @@
 # Defines project metadata, dependencies and development tool configuration.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "donapt"
+version = "0.1.0"
+description = "AI-assisted web application that assesses the technical suitability of medical equipment for donation to healthcare facilities, considering their available resources and operating conditions."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "Aiala Elejalde", email = "elejalde46@gmail.com" }
+]
+dependencies = [
+    "beautifulsoup4>=4.15,<5",
+    "PyMuPDF>=2.2,<3",
+    "requests>=2.34.2,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9,<10"]
+
+[tool.setuptools.packages.find]
+include = ["backend", "backend.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
