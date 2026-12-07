@@ -63,8 +63,8 @@ def validate_assessment(
             raise ValueError("Each operation needs an explanation.")
         if not isinstance(evidence, list):
             raise ValueError("Expected an evidence list.")
-        if status == "RESTRICTED" and not evidence:
-            raise ValueError("Restricted operations require at least one citation.")
+        if status in ("RESTRICTED", "UNCERTAIN") and not evidence:
+            raise ValueError(f"{status.title()} operations require at least one citation.")
 
         for citation in evidence:
             _validate_citation(citation, texts, internal=pdf_url is not None)

@@ -9,7 +9,7 @@ import pytest
 import requests
 
 from backend.document_search.download import download_pdf
-from backend.integrations import ocr, openai, public_web
+from backend.integrations import exa, ocr, openai, public_web
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
 
 
@@ -46,6 +46,111 @@ def test_follows_public_redirect_and_reuses_response_without_reading_redirect_bo
     assert [call.args[0].url for call in send.call_args_list] == [start, target]
     assert all(call.kwargs["stream"] for call in send.call_args_list)
     redirect.iter_content.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "declared_type", "content_type", "error"), [
+    (200, "Application/PDF; version=1.7", "application/pdf", "unsupported_content_type"),
+    (200, "application/octet-stream", "application/octet-stream", "unsupported_content_type"),
+    (200, None, None, "unsupported_content_type"),
+    (403, "application/pdf", "application/pdf", "http_403"),
+])
+def test_html_only_reports_final_type_without_reading_non_html_body(
+    session, status, declared_type, content_type, error
+):
+    start = "https://publisher.example/download"
+    target = "https://publisher.example/opaque"
+    headers = {"Content-Type": declared_type} if declared_type else {}
+    final = reply(status, headers)
+    final.iter_content = Mock(side_effect=AssertionError("Non-HTML body must not be read"))
+    send = session.get_adapter.return_value.send
+    send.side_effect = [reply(302, {"Location": "/opaque"}), final]
+
+    result = PublicWeb(session, timeout=15, html_only=True).fetch(start)
+
+    assert result == public_web.PageResponse(target, error=error, content_type=content_type)
+    assert [call.args[0].url for call in send.call_args_list] == [start, target]
+    final.iter_content.assert_not_called()
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "application/xhtml+xml"])
+def test_html_only_returns_html_and_still_enforces_body_limit(session, monkeypatch, content_type):
+    monkeypatch.setattr(public_web, "WEB_MAX_HTML_BYTES", 4)
+    send = session.get_adapter.return_value.send
+    headers = {"Content-Type": f"{content_type}; charset=utf-8"}
+    send.side_effect = [reply(200, headers, b"Page"), reply(200, headers, b"Too long")]
+    web = PublicWeb(session, timeout=15, html_only=True)
+
+    page = web.fetch("https://publisher.example/page")
+    oversized = web.fetch("https://publisher.example/oversized")
+
+    assert page.html == "Page" and page.content_type == content_type
+    assert oversized.error == "content_limit" and oversized.html is None
+
+
+def test_evaluation_shares_html_and_failures_but_does_not_share_across_evaluations(session):
+    page = "https://publisher.example/terms"
+    failed = "https://publisher.example/unavailable"
+    send = session.get_adapter.return_value.send
+    send.side_effect = [
+        reply(200, {"Content-Type": "text/html"}, b"Terms"),
+        requests.Timeout(),
+        reply(200, {"Content-Type": "text/html"}, b"New terms"),
+        reply(200, {"Content-Type": "text/html"}, b"Recovered"),
+    ]
+
+    with public_web.cache_web_requests():
+        discovery = PublicWeb(session, timeout=15, html_only=True)
+        legal = PublicWeb(session, timeout=15, blocked_url="https://publisher.example/manual.pdf")
+        assert discovery.fetch(page).html == legal.fetch(page).html == "Terms"
+        assert legal.fetch(failed).error == discovery.fetch(failed).error == "request_timeout"
+        assert send.call_count == 2
+    with public_web.cache_web_requests():
+        discovery = PublicWeb(session, timeout=15, html_only=True)
+        assert discovery.fetch(page).html == "New terms"
+        assert discovery.fetch(failed).html == "Recovered"
+
+
+def test_cached_redirect_cannot_expose_a_blocked_pdf_to_legal_review(download_send):
+    alias = "https://publisher.example/notice"
+    pdf_url = "https://publisher.example/manual.pdf"
+    pdf_headers = {"Content-Type": "application/pdf"}
+    header_only = reply(200, pdf_headers)
+    header_only.iter_content = Mock(side_effect=AssertionError("PDF body must not be read"))
+    download_send.side_effect = [
+        reply(302, {"Location": pdf_url}), header_only,
+        reply(200, pdf_headers, b"%PDF-1.7 legal source"),
+        reply(200, pdf_headers, b"%PDF-1.7 downloaded"),
+    ]
+
+    with public_web.cache_web_requests():
+        with public_web.open_public_web(timeout=15, html_only=True) as discovery:
+            assert discovery.fetch(alias).content_type == "application/pdf"
+        with public_web.open_public_web(timeout=15, blocked_url=pdf_url) as blocked:
+            assert blocked.fetch(alias).error == "blocked_url"
+        with public_web.open_public_web(timeout=15, blocked_url=alias) as legal:
+            assert legal.fetch(pdf_url).pdf == b"%PDF-1.7 legal source"
+        with public_web.open_public_web(timeout=15, blocked_url=pdf_url) as blocked:
+            assert blocked.fetch(pdf_url).error == "blocked_url"
+        assert download_pdf(pdf_url).pdf == b"%PDF-1.7 downloaded"
+
+    assert [request.args[0].url for request in download_send.call_args_list] == [
+        alias, pdf_url, pdf_url, pdf_url,
+    ]
+    header_only.iter_content.assert_not_called()
+
+
+def test_discovery_cannot_read_a_pdf_body_cached_by_legal_collection(download_send):
+    pdf_url = "https://publisher.example/legal.pdf"
+    download_send.return_value = reply(200, {"Content-Type": "application/pdf"}, b"%PDF-1.7")
+
+    with public_web.cache_web_requests():
+        with public_web.open_public_web(timeout=15, blocked_url="https://publisher.example/manual.pdf") as legal:
+            assert legal.fetch(pdf_url).pdf
+        with public_web.open_public_web(timeout=15, html_only=True) as discovery:
+            assert discovery.fetch(pdf_url) == public_web.PageResponse(
+                pdf_url, error="unsupported_content_type", content_type="application/pdf"
+            )
+    download_send.assert_called_once()
 
 
 @pytest.mark.parametrize("url", [
@@ -156,7 +261,7 @@ def test_download_returns_pdf_bytes_without_opening_the_pdf(download_send):
     pdf = b"%PDF-1.7\ntruncated"
     download_send.return_value = reply(200, {"Content-Type": "application/pdf"}, pdf)
 
-    result = download_pdf(url)
+    result = download_pdf("https://publisher.example/manu%61l.pdf")
 
     assert result.error is None
     assert result.url == url
@@ -280,6 +385,96 @@ def test_openai_bounds_response_size_with_or_without_declared_length(api, monkey
     api.send.return_value = response
     with pytest.raises(RuntimeError, match="too large"):
         openai.create_response({})
+
+
+@pytest.fixture
+def exa_api(monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "test-exa-key")
+    adapter_factory = Mock()
+    monkeypatch.setattr(exa.requests.adapters, "HTTPAdapter", adapter_factory)
+    return adapter_factory
+
+
+@pytest.mark.parametrize("results", [
+    [],
+    [
+        {"url": "http://publisher.example/z", "title": "Z"},
+        {"url": "https://youtube.com/a", "title": "A"},
+        {"url": "http://publisher.example/z"},
+    ],
+])
+def test_exa_requests_one_lite_search_without_filtering(exa_api, results):
+    send = exa_api.return_value.send
+    send.return_value = reply(
+        200, {"Content-Type": "application/json"}, json.dumps({"results": results}).encode()
+    )
+    query = "Acme X100 service manual PDF"
+
+    assert exa.search_exa(query) == results
+
+    exa_api.assert_called_once_with(max_retries=0)
+    send.assert_called_once()
+    request = send.call_args.args[0]
+    assert (request.method, request.url) == ("POST", "https://api.exa.ai/search")
+    assert request.headers["x-api-key"] == "test-exa-key"
+    assert json.loads(request.body) == {"query": query, "type": "lite", "numResults": 10}
+    assert send.call_args.kwargs["verify"] is True
+    assert send.call_args.kwargs["proxies"] == {}
+
+
+@pytest.mark.parametrize("status,body,error", [
+    (302, b"", "HTTP 302"),
+    (429, b"", "HTTP 429"),
+    (200, b"not-json", "invalid response"),
+    (200, b"{}", "invalid search results"),
+    (200, b'{"results":[{}]}', "invalid search results"),
+])
+def test_exa_reports_unsuccessful_responses_without_retry(exa_api, status, body, error):
+    send = exa_api.return_value.send
+    send.return_value = reply(status, {"Location": "https://other.example/"}, body)
+
+    with pytest.raises(RuntimeError, match=error):
+        exa.search_exa("query")
+
+    send.assert_called_once()
+
+
+def test_exa_keeps_only_the_first_ten_results(exa_api):
+    results = [{"url": f"https://publisher.example/{index}"} for index in range(11)]
+    exa_api.return_value.send.return_value = reply(
+        200, {}, json.dumps({"results": [*results, {}]}).encode()
+    )
+    assert exa.search_exa("query") == results[:10]
+
+
+@pytest.mark.parametrize("declared_length", [None, "10"])
+def test_exa_rejects_oversized_stream_before_parsing(exa_api, declared_length):
+    headers = {"Content-Length": declared_length} if declared_length is not None else {}
+    response = reply(200, headers)
+    response.iter_content = Mock(return_value=iter([b" " * (64 * 1024), b" "]))
+    exa_api.return_value.send.return_value = response
+    with pytest.raises(RuntimeError, match="too large"):
+        exa.search_exa("query")
+
+
+def test_exa_reports_timeout_without_retrying_or_exposing_credentials(exa_api):
+    send = exa_api.return_value.send
+    send.side_effect = requests.Timeout("test-exa-key")
+
+    with pytest.raises(RuntimeError, match="Exa request failed") as error:
+        exa.search_exa("query")
+
+    assert "test-exa-key" not in str(error.value)
+    send.assert_called_once()
+
+
+def test_exa_requires_a_key_before_sending(monkeypatch, exa_api):
+    monkeypatch.delenv("EXA_API_KEY")
+
+    with pytest.raises(ValueError, match="EXA_API_KEY is not configured"):
+        exa.search_exa("query")
+
+    exa_api.assert_not_called()
 
 
 def test_ocr_sends_image_via_stdin_and_reads_stdout(monkeypatch):

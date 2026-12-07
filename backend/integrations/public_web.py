@@ -4,7 +4,8 @@ of online content and documents.
 """
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from ipaddress import ip_address, ip_network
 from posixpath import normpath
 import socket
@@ -16,16 +17,23 @@ import requests
 from backend.settings import WEB_MAX_HTML_BYTES, WEB_MAX_PDF_BYTES, WEB_MAX_REDIRECTS
 
 IPV6_TRANSLATION_NETWORKS = (ip_network("64:ff9b::/96"), ip_network("64:ff9b:1::/48"))
+HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
 
 
 @dataclass(frozen=True)
 class PageResponse:
-    """Hold the result URL and either HTML text, PDF bytes, or an error code."""
+    """Hold the result URL, content or error, and media type for HTML-only requests."""
 
     url: str
     html: str | None = None
     error: str | None = None
     pdf: bytes | None = None
+    content_type: str | None = None
+
+
+_evaluation_cache: ContextVar[dict[tuple[str, bool], PageResponse | str] | None] = ContextVar(
+    "web_evaluation_cache", default=None
+)
 
 
 class UnsafeAddress(requests.RequestException):
@@ -39,6 +47,25 @@ def page_url(url: str) -> str:
     if parts.scheme == "https" and host.endswith(":443"):
         host = host[:-4]
     return urlunsplit((parts.scheme, host, parts.path or "/", parts.query, ""))
+
+
+def encode_html_link_path_spaces(url: str, href: str) -> str:
+    """Encode literal path spaces in a resolved HTML link without rewriting other components."""
+    address, fragment_separator, fragment = url.partition("#")
+    address, query_separator, query = address.partition("?")
+    scheme, scheme_separator, authority_and_path = address.partition("://")
+    if not scheme_separator:
+        return url
+    authority, path_separator, path = authority_and_path.partition("/")
+    if " " not in path:
+        return url
+
+    # URL resolution can silently strip control characters from the original link.
+    _check_url_text(href.replace(" ", ""))
+    return (
+        scheme + scheme_separator + authority + path_separator + path.replace(" ", "%20")
+        + query_separator + query + fragment_separator + fragment
+    )
 
 
 def validated_https_hostname(url: str) -> str:
@@ -63,6 +90,11 @@ def validated_https_hostname(url: str) -> str:
     except UnicodeError:
         raise UnsafeAddress() from None
     return parts.hostname
+
+
+def prepare_https_url(url: str) -> str:
+    """Return the validated URL that the public transport will actually request."""
+    return _prepare_public_request(url).url
 
 
 def document_url_key(url: str) -> tuple[str, str]:
@@ -108,25 +140,25 @@ class PublicWeb:
         timeout: float,
         blocked_url: str | None = None,
         follow_redirects: bool = True,
+        html_only: bool = False,
     ):
-        """Set up the request limits, redirect policy, and optional document block."""
+        """Set up request limits and policies for redirects and accepted content."""
         self.session = session
         self.session.trust_env = False
         self.session.mount("https://", PublicHttpsAdapter(max_retries=0))
         self.timeout = timeout
         self._follow_redirects = follow_redirects
+        self._html_only = html_only
+        self._shared_responses = _evaluation_cache.get() if html_only or blocked_url is not None else None
         self._blocked_address = None
         if blocked_url is not None:
-            validated_https_hostname(blocked_url)
-            prepared_url = requests.Request("GET", blocked_url).prepare().url
-            self._blocked_address = document_url_key(prepared_url)
+            self._blocked_address = document_url_key(prepare_https_url(blocked_url))
         self._responses: dict[str, PageResponse] = {}
 
     def fetch(self, url: str) -> PageResponse:
-        """Fetch HTML or PDF content, checking each URL before making a request.
+        """Fetch HTML or PDF content, or only HTML when configured.
 
-        Reuse successful responses within this client and return an error code
-        when a request fails or the content cannot be accepted.
+        Reuse web responses within the evaluation when a cache is active.
         """
         try:
             validated_https_hostname(url)
@@ -136,7 +168,7 @@ class PublicWeb:
 
         visited: set[str] = set()
         for hop in range(WEB_MAX_REDIRECTS + 1):
-            if current in self._responses:
+            if self._shared_responses is None and current in self._responses:
                 result = self._responses[current]
                 break
             if current in visited:
@@ -145,10 +177,7 @@ class PublicWeb:
             visited.add(current)
 
             try:
-                request = requests.Request(
-                    "GET", current, headers={"Accept-Encoding": "identity"}
-                ).prepare()
-                validated_https_hostname(request.url)
+                request = _prepare_public_request(current)
                 if (
                     self._blocked_address is not None
                     and document_url_key(request.url) == self._blocked_address
@@ -156,32 +185,22 @@ class PublicWeb:
                     result = PageResponse(current, error="blocked_url")
                     break
 
-                deadline = monotonic() + self.timeout
-                adapter = self.session.get_adapter(request.url)
-                with adapter.send(
-                    request, stream=True, timeout=self.timeout, verify=True, proxies={}
-                ) as response:
-                    if monotonic() >= deadline:
-                        result = PageResponse(current, error="request_timeout")
-                        break
-                    if response.is_redirect:
-                        if not self._follow_redirects:
-                            result = PageResponse(current, error="redirect_not_followed")
-                            break
-                        if hop == WEB_MAX_REDIRECTS:
-                            result = PageResponse(current, error="redirect_limit")
-                            break
-                        location = response.headers["Location"]
-                        _check_url_text(location)
-                        current = urljoin(current, location)
-                        validated_https_hostname(current)
-                        current = page_url(current)
-                        continue
-                    if not 200 <= response.status_code < 300:
-                        result = PageResponse(current, error=f"http_{response.status_code}")
-                        break
-                    result = self._read_content(current, response, deadline)
+                # Preserve discovery URL keys; downloads report the actual request URL.
+                response_url = current if self._follow_redirects else request.url
+                response = self._get_response(response_url, request)
+                if isinstance(response, PageResponse):
+                    result = response if response.url == response_url else replace(response, url=response_url)
                     break
+                if not self._follow_redirects:
+                    result = PageResponse(current, error="redirect_not_followed")
+                    break
+                if hop == WEB_MAX_REDIRECTS:
+                    result = PageResponse(current, error="redirect_limit")
+                    break
+                _check_url_text(response)
+                current = urljoin(current, response)
+                validated_https_hostname(current)
+                current = page_url(current)
             except UnsafeAddress:
                 result = PageResponse(current, error="unsupported_address")
                 break
@@ -192,10 +211,66 @@ class PublicWeb:
                 result = PageResponse(current, error="request_failed")
                 break
 
-        if result.error is None:
+        if not self._html_only and result.content_type is not None:
+            result = replace(result, content_type=None)
+        if self._shared_responses is None and result.error is None:
             for address in visited:
                 self._responses[address] = result
         return result
+
+    def _get_response(self, url: str, request: requests.PreparedRequest) -> PageResponse | str:
+        """Return a cached HTTP response or make a new request."""
+        cache = self._shared_responses
+        if cache is None:
+            return self._request(url, request)
+
+        key = (request.url, False)
+        html_key = (request.url, True)
+        if self._html_only and html_key in cache:
+            return cache[html_key]
+        if key in cache:
+            cached = cache[key]
+            if (self._html_only and isinstance(cached, PageResponse)
+                    and cached.content_type == "application/pdf"
+                    and not (cached.error or "").startswith("http_")):
+                return PageResponse(cached.url, error="unsupported_content_type", content_type="application/pdf")
+            return cached
+
+        response = self._request(url, request)
+        if (self._html_only and isinstance(response, PageResponse)
+                and response.content_type == "application/pdf"
+                and response.error == "unsupported_content_type"):
+            cache[html_key] = response
+        else:
+            cache[key] = response
+        return response
+
+    def _request(self, url: str, request: requests.PreparedRequest) -> PageResponse | str:
+        """Read one response or return its redirect location."""
+        deadline = monotonic() + self.timeout
+        adapter = self.session.get_adapter(request.url)
+        try:
+            with adapter.send(
+                request, stream=True, timeout=self.timeout, verify=True, proxies={}
+            ) as response:
+                if monotonic() >= deadline:
+                    return PageResponse(url, error="request_timeout")
+                if response.is_redirect:
+                    return response.headers["Location"]
+                content_type = _content_type(response)
+                if not 200 <= response.status_code < 300:
+                    result = PageResponse(url, error=f"http_{response.status_code}")
+                elif self._html_only and content_type not in HTML_CONTENT_TYPES:
+                    result = PageResponse(url, error="unsupported_content_type")
+                else:
+                    result = self._read_content(url, response, deadline)
+                return replace(result, content_type=content_type)
+        except UnsafeAddress:
+            return PageResponse(url, error="unsupported_address")
+        except requests.Timeout:
+            return PageResponse(url, error="request_timeout")
+        except (requests.RequestException, OSError, ValueError):
+            return PageResponse(url, error="request_failed")
 
     @staticmethod
     def _read_content(url: str, response: requests.Response, deadline: float) -> PageResponse:
@@ -204,8 +279,8 @@ class PublicWeb:
         Check the declared size and the bytes actually received, and check the
         deadline while reading. Decode HTML to text and leave PDFs as bytes.
         """
-        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-        if media_type not in {"text/html", "application/xhtml+xml", "application/pdf"}:
+        media_type = _content_type(response)
+        if media_type not in HTML_CONTENT_TYPES and media_type != "application/pdf":
             return PageResponse(url, error="unsupported_content_type")
         if response.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity"):
             return PageResponse(url, error="unsupported_content_encoding")
@@ -247,14 +322,49 @@ class PublicWeb:
 
 
 @contextmanager
+def cache_web_requests():
+    """Share web responses during one equipment evaluation, then discard them."""
+    cache = {}
+    token = _evaluation_cache.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _evaluation_cache.reset(token)
+
+
+@contextmanager
 def open_public_web(
-    *, timeout: float, blocked_url: str | None = None, follow_redirects: bool = True
+    *,
+    timeout: float,
+    blocked_url: str | None = None,
+    follow_redirects: bool = True,
+    html_only: bool = False,
 ):
     """Provide a web client and close its HTTP session when leaving the block."""
     with requests.Session() as session:
         yield PublicWeb(
-            session, timeout=timeout, blocked_url=blocked_url, follow_redirects=follow_redirects
+            session, timeout=timeout, blocked_url=blocked_url,
+            follow_redirects=follow_redirects, html_only=html_only,
         )
+
+
+def _prepare_public_request(url: str) -> requests.PreparedRequest:
+    """Validate both the supplied address and its prepared HTTPS representation."""
+    try:
+        validated_https_hostname(url)
+        request = requests.Request(
+            "GET", page_url(url), headers={"Accept-Encoding": "identity"}
+        ).prepare()
+        validated_https_hostname(request.url)
+    except (requests.exceptions.InvalidURL, ValueError):
+        raise UnsafeAddress() from None
+    return request
+
+
+def _content_type(response: requests.Response) -> str | None:
+    """Return the content type without parameters."""
+    return response.headers.get("Content-Type", "").partition(";")[0].strip().lower() or None
 
 
 def _check_url_text(url: str) -> None:

@@ -11,6 +11,7 @@ from backend.integrations.openai import create_response
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
+from backend.legal_review.page_selection import select_legal_pages
 from backend.legal_review.validator import OPERATIONS, STATUSES, validate_assessment
 from backend.settings import (
     LEGAL_MAX_OUTPUT_TOKENS,
@@ -153,13 +154,13 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             ),
             error="pdf_extraction_incomplete",
         )
-    pages = {page["page"]: page["text"] for page in extracted}
-    if not any(pages.values()):
+    if not any(page["text"] for page in extracted):
         return PdfReview(
             decide_pdf_review(web_decision, None, pdf_text_available=False),
             error="no_readable_text",
         )
 
+    selected_pages = select_legal_pages(extracted)
     instructions = _PDF_PROMPT.read_text(encoding="utf-8")
     try:
         response = create_response({
@@ -169,7 +170,7 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             "input": json.dumps({
                 "pdf": {
                     "url": document_url,
-                    "pages": extracted,
+                    "pages": selected_pages,
                 },
                 "web_sources": list(web_review.sources.values()),
             }, ensure_ascii=False),
@@ -183,7 +184,7 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             _read_assessment(output),
             _readable_texts(web_review.sources),
             pdf_url=document_url,
-            pdf_pages=pages,
+            pdf_pages={page["page"]: page["text"] for page in selected_pages},
         )
     except (ValueError, RuntimeError) as error:
         return PdfReview(

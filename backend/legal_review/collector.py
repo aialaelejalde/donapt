@@ -15,6 +15,7 @@ from backend.integrations.public_web import (
     PublicWeb,
     UnsafeAddress,
     document_url_key,
+    encode_html_link_path_spaces,
     open_public_web,
     page_url,
     validated_https_hostname,
@@ -131,7 +132,7 @@ class LegalCollector:
             href = anchor["href"].strip()
             if not href or href.startswith("#"):
                 continue
-            target = _link_url(base_url, href)
+            target = _link_url(base_url, href, document_key=self._document)
             if target is None or target == url:
                 continue
             label = " ".join(anchor.stripped_strings)
@@ -192,13 +193,16 @@ def collect_legal_information(primary_url: str | None = None, document_url: str 
         yield LegalCollector(web, primary, document)
 
 
-def _link_url(base: str, href: str) -> str | None:
+def _link_url(base: str, href: str, *, document_key: tuple[str, str] | None = None) -> str | None:
     """Convert a link into an absolute HTTPS URL
     that can be used to retrieve a web source.
     """
     try:
         target = urljoin(base, href)
-        validated_https_hostname(target)
-        return page_url(target)
+        encoded = encode_html_link_path_spaces(target, href) if document_key is not None else target
+        validated_https_hostname(encoded)
+        if encoded != target and document_url_key(encoded) != document_key:
+            return None
+        return page_url(encoded)
     except (UnsafeAddress, ValueError):
         return None

@@ -25,5 +25,8 @@ dev = ["pytest>=9,<10"]
 [tool.setuptools.packages.find]
 include = ["backend", "backend.*"]
 
+[tool.setuptools.package-data]
+backend = ["*/prompts/*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

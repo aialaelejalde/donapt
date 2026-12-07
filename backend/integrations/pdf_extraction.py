@@ -22,6 +22,8 @@ def extract_pdf_pages(pdf: bytes) -> list[dict]:
     pages = []
     ocr_time_left = float(OCR_DOCUMENT_TIMEOUT)
     with pymupdf.open(stream=pdf, filetype="pdf") as document:
+        if not document.is_pdf:
+            raise ValueError("Expected a PDF document.")
         for index in range(document.page_count):
             result = {"page": index + 1, "text": None, "origin": None, "error": None}
             pages.append(result)

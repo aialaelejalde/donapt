@@ -3,14 +3,18 @@
 from unittest.mock import Mock, call
 
 import pytest
+import requests
 
-from backend.integrations.public_web import PageResponse
+from backend.document_search import search as document_search
+from backend.document_search.provenance import DocumentCandidate
+from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
+from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.workflow import run
 
 
 PRIMARY = "https://publisher.example/catalog"
-DOCUMENT = "https://PUBLISHER.example:443/manual.pdf?edition=1#download"
+DOCUMENT = "https://PUBLISHER.example:443/manu%61l.pdf?edition=1#download"
 DOWNLOAD_URL = "https://publisher.example/manual.pdf?edition=1"
 PDF = b"%PDF-1.7 synthetic bytes"
 
@@ -32,8 +36,8 @@ def test_authorized_candidate_reuses_downloaded_bytes_and_page_records_in_order(
     result = run.run_legal_review(DOCUMENT, PRIMARY)
 
     assert phases.mock_calls == [
-        call.web(PRIMARY, DOCUMENT),
-        call.download(DOCUMENT),
+        call.web(PRIMARY, DOWNLOAD_URL),
+        call.download(DOWNLOAD_URL),
         call.internal(phases.web.return_value, DOWNLOAD_URL, PDF),
     ]
     assert phases.internal.call_args.args[0] is phases.web.return_value
@@ -54,7 +58,7 @@ def test_unfavorable_web_review_stops_before_download(phases, decision, error):
 
     result = run.run_legal_review(DOCUMENT, PRIMARY)
 
-    assert phases.mock_calls == [call.web(PRIMARY, DOCUMENT)]
+    assert phases.mock_calls == [call.web(PRIMARY, DOWNLOAD_URL)]
     assert result.decision == decision
     assert result.web_review.error == error
     assert result.pdf_review is None
@@ -74,7 +78,7 @@ def test_failed_or_mismatched_download_stops_before_internal_review(phases, resp
 
     result = run.run_legal_review(DOCUMENT, PRIMARY)
 
-    assert phases.mock_calls == [call.web(PRIMARY, DOCUMENT), call.download(DOCUMENT)]
+    assert phases.mock_calls == [call.web(PRIMARY, DOWNLOAD_URL), call.download(DOWNLOAD_URL)]
     assert result.decision == decision
     assert result.download_error == error
     assert result.pdf_review is None
@@ -96,3 +100,183 @@ def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decisi
     assert result.pdf_review.error == error
     assert result.pdf is None
     assert result.pdf_review.pages is None
+
+
+def test_document_collection_stops_at_five_and_keeps_legal_results(monkeypatch):
+    candidates = [
+        DocumentCandidate(f"https://publisher.example/manual-{index}.pdf", PRIMARY, "observed_link")
+        for index in range(6)
+    ]
+    search = Mock(return_value=candidates)
+    pages = [{"page": 1, "text": "Manual", "origin": "ocr", "error": None}]
+    granted = run.LegalReviewResult(
+        "authorized", WebReview("internal_review_required", [], {}),
+        pdf_review=PdfReview("authorized", [], pages=pages), pdf=PDF,
+    )
+    review = Mock(return_value=granted)
+    monkeypatch.setattr(run, "search_documents", search)
+    monkeypatch.setattr(run, "run_legal_review", review)
+
+    authorized = run.collect_authorized_documents("Acme", "X100", "Rev B")
+
+    search.assert_called_once_with(
+        "Acme X100 Rev B technical specifications instructions for use operator manual service manual PDF",
+        "X100",
+    )
+    assert review.call_args_list == [
+        call(candidate.document_url, candidate.source_url) for candidate in candidates[:5]
+    ]
+    assert [document.candidate for document in authorized] == candidates[:5]
+    assert all(document.legal_review is granted for document in authorized)
+
+
+def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(monkeypatch):
+    batches = [
+        [
+            DocumentCandidate(f"https://publisher.example/{batch}-{index}.pdf", PRIMARY, "observed_link")
+            for index in range(12)
+        ]
+        for batch in range(4)
+    ]
+    duplicate = DocumentCandidate(
+        "https://PUBLISHER.example:443/0-0.pdf#notes", "https://publisher.example/other", "observed_link"
+    )
+    resurfaced = batches[0][5]
+    invalid = DocumentCandidate("https://publisher.example:bad/invalid.pdf", PRIMARY, "observed_link")
+    search = Mock(side_effect=[batches[0], [duplicate, invalid, resurfaced, *batches[1]], *batches[2:]])
+    review = Mock(return_value=run.LegalReviewResult("restricted", WebReview("restricted", None, {})))
+    monkeypatch.setattr(run, "search_documents", search)
+    monkeypatch.setattr(run, "run_legal_review", review)
+
+    assert run.collect_authorized_documents("Acme", "X100") == []
+
+    assert search.call_args_list == [
+        call(query, "X100") for query in run.build_document_queries("Acme", "X100")
+    ]
+    assert review.call_args_list == [
+        call(candidate.document_url, candidate.source_url)
+        for candidate in [*batches[0][:5], resurfaced, *batches[1][:4], *batches[2][:5], *batches[3][:5]]
+    ]
+
+
+def test_document_collection_skips_unpreparable_url_and_requests_only_the_reviewed_url(
+    monkeypatch, caplog,
+):
+    bad = DocumentCandidate("https://*.example/manual.pdf", PRIMARY, "observed_link")
+    candidate = DocumentCandidate(DOCUMENT, PRIMARY, "observed_link")
+    monkeypatch.setattr(run, "search_documents", Mock(return_value=[bad, candidate]))
+    web = Mock(return_value=WebReview("internal_review_required", [], {}))
+    monkeypatch.setattr(run, "interpret_web_review", web)
+    monkeypatch.setattr(run, "interpret_pdf_review", Mock(return_value=PdfReview("authorized")))
+    response = requests.Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = "application/pdf"
+    response._content = PDF
+    response._content_consumed = True
+    send = Mock(return_value=response)
+    monkeypatch.setattr(PublicHttpsAdapter, "send", send)
+
+    with caplog.at_level("INFO", logger=run.__name__):
+        authorized = run.collect_authorized_documents("Acme", "X100")
+
+    assert "URL could not be prepared" in caplog.text
+    assert [item.candidate for item in authorized] == [candidate]
+    web.assert_called_once_with(PRIMARY, DOWNLOAD_URL)
+    send.assert_called_once()
+    assert send.call_args.args[0].url == DOWNLOAD_URL
+
+
+def test_document_collection_keeps_authorized_results_after_search_failure(monkeypatch, caplog):
+    first = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    second = DocumentCandidate("https://publisher.example/second.pdf", PRIMARY, "observed_link")
+    unavailable = DocumentCandidate("https://publisher.example/third.pdf", PRIMARY, "observed_link")
+    exa = Mock(side_effect=[
+        [{"url": first.document_url}],
+        RuntimeError("Exa request failed."),
+        [],
+        [{"url": second.document_url}, {"url": unavailable.document_url}],
+    ])
+    discover = Mock(side_effect=[[first], [second, unavailable]])
+    granted = run.LegalReviewResult(
+        "authorized", WebReview("internal_review_required", [], {}),
+        pdf_review=PdfReview("authorized", [], pages=[]), pdf=PDF,
+    )
+    review = Mock(side_effect=[
+        granted, granted,
+        run.LegalReviewResult("technical_unavailable", WebReview("technical_unavailable", None, {})),
+    ])
+    monkeypatch.setattr(document_search, "search_exa", exa)
+    monkeypatch.setattr(document_search, "discover_document_candidates", discover)
+    monkeypatch.setattr(run, "run_legal_review", review)
+
+    assert run.collect_authorized_documents("Acme", "X100") == [
+        run.AuthorizedDocument(first, granted),
+        run.AuthorizedDocument(second, granted),
+    ]
+    assert "Document search query 2 failed: Exa request failed." in caplog.text
+    assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
+    assert discover.call_count == 2
+    assert review.call_args_list == [
+        call(candidate.document_url, candidate.source_url) for candidate in (first, second, unavailable)
+    ]
+
+
+def test_document_collection_reuses_failed_web_review_without_downloading(monkeypatch):
+    results = [{"url": PRIMARY}]
+    exa = Mock(side_effect=[results, results, [], []])
+    monkeypatch.setattr(document_search, "search_exa", exa)
+    page = requests.Response()
+    page.status_code = 200
+    page.headers["Content-Type"] = "text/html"
+    page._content = b'<a href="/first.pdf">First</a><a href="/second.pdf">Second</a>'
+    page._content_consumed = True
+    send = Mock(return_value=page)
+    monkeypatch.setattr(PublicHttpsAdapter, "send", send)
+    gpt = Mock(return_value={"status": "failed"})
+    monkeypatch.setattr(interpreter, "create_response", gpt)
+    download = Mock()
+    monkeypatch.setattr(run, "download_pdf", download)
+
+    assert run.collect_authorized_documents("Acme", "X100") == []
+
+    assert [request.args[0].url for request in send.call_args_list] == [PRIMARY]
+    gpt.assert_called_once()
+    download.assert_not_called()
+
+
+def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatch, phases):
+    first = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    second = DocumentCandidate(
+        "https://publisher.example/second.pdf", f"{PRIMARY}#manuals", "observed_link"
+    )
+    other_source = DocumentCandidate(
+        "https://publisher.example/third.pdf", f"{PRIMARY}?region=other", "observed_link"
+    )
+    search = Mock(side_effect=[[first, other_source], [second], [], []] * 2)
+    monkeypatch.setattr(run, "search_documents", search)
+    passed = WebReview("internal_review_required", [], {PRIMARY: {"text": "Download terms"}})
+    restricted = WebReview("restricted", None, {})
+    phases.web.side_effect = [passed, restricted] * 2
+    second_pdf = b"%PDF-1.7 another document"
+    phases.download.side_effect = [
+        PageResponse(first.document_url, pdf=PDF),
+        PageResponse(second.document_url, pdf=second_pdf),
+    ] * 2
+    phases.internal.return_value = PdfReview("authorized")
+
+    for _ in range(2):
+        authorized = run.collect_authorized_documents("Acme", "X100")
+        assert [document.candidate for document in authorized] == [first, second]
+        assert all(document.legal_review.web_review is passed for document in authorized)
+
+    assert phases.web.call_args_list == [
+        call(first.source_url, first.document_url),
+        call(other_source.source_url, other_source.document_url),
+    ] * 2
+    assert phases.download.call_args_list == [
+        call(first.document_url), call(second.document_url),
+    ] * 2
+    assert phases.internal.call_args_list == [
+        call(passed, first.document_url, PDF),
+        call(passed, second.document_url, second_pdf),
+    ] * 2

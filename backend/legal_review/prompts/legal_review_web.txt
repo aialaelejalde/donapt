@@ -14,7 +14,7 @@ donapt is intended for commercial use. It has no special permissions or addition
 2. DOWNLOAD: Download the technical document for assessment.
 3. TEMPORARY_STORAGE: Keep a temporary local copy and delete it when the assessment is completed or cancelled.
 4. LOCAL_PROCESSING: Read, extract, index, and retrieve information locally using RAG.
-5. AI_PROCESSING: Send web source text and all extractable text from the technical document to the OpenAI API for legal review, and relevant document excerpts for technical assessment, not for model training.
+5. AI_PROCESSING: Send web source text and selected extractable text from the technical document to the OpenAI API for legal review, and relevant document excerpts for technical assessment, not for model training.
 6. REPORT_GENERATION: Use extracted technical facts to produce an original assessment report with source references. donapt does not redistribute original documents or reproduce complete manuals.
 
 ### Web review

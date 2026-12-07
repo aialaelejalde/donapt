@@ -29,7 +29,8 @@ def assessment_rows(**first):
 
 @pytest.mark.parametrize(("status", "quote", "expected_error"), [
     ("ALLOWED", None, None),
-    ("UNCERTAIN", None, None),
+    ("UNCERTAIN", None, "Uncertain operations require at least one citation"),
+    ("UNCERTAIN", "Personal use only.", None),
     ("RESTRICTED", None, "require at least one citation"),
     ("ALLOWED", "Different text.", "does not match"),
 ])
@@ -47,7 +48,7 @@ def test_validates_evidence_for_each_status(status, quote, expected_error):
             validate_assessment(assessment, sources)
 
 
-def test_uncertain_without_evidence_still_requires_an_explanation():
+def test_uncertain_still_requires_an_explanation():
     with pytest.raises(ValueError, match="needs an explanation"):
         validate_assessment({"operations": assessment_rows(status="UNCERTAIN", explanation=" ")}, {})
 
@@ -103,6 +104,25 @@ def test_exposes_source_text_and_links_without_making_the_manual_callable(websit
             links[privacy]["id"], links["https://publisher.example/products"]["id"]
         }
     assert open_web.call_args.kwargs["blocked_url"] == DOCUMENT
+
+
+def test_retains_pdf_offer_with_path_spaces_without_exposing_a_callable_link(website):
+    pages, calls = website
+    document = "https://publisher.example/Model%20A%20Rev%2b.pdf?b=%2f&a=1+2"
+    pages[PRIMARY] = """
+        <p><a href="/Model A%20Rev%2b.pdf?b=%2f&amp;a=1+2">Download manual</a></p>
+        <a href="/Model&#9; A%20Rev%2b.pdf?b=%2f&amp;a=1+2">Malformed link</a>
+        <a href="/Model A%20Rev%2b.pdf?b=bad value">Malformed query</a>
+        <a href="/Other Manual.pdf">Unrelated PDF</a>
+    """
+
+    with collect_legal_information(PRIMARY, document) as review:
+        (offer,) = review.primary.links
+        assert offer["url"] == document
+        assert offer["target_document"] is True
+        assert offer["labels"] == ["Download manual"]
+        assert review.available_link_ids() == []
+        assert calls == [PRIMARY]
 
 
 def test_reads_only_known_ids_and_keeps_earlier_links_available(website):
@@ -206,6 +226,12 @@ def test_linked_pdf_keeps_citable_pages_when_one_page_fails(website, legal_pdf, 
     rows[0]["evidence"][0]["quote"] = "First page. Personal use only."
     with pytest.raises(ValueError, match="does not match"):
         validate_assessment({"operations": rows}, texts)
+
+
+def test_pdf_extraction_rejects_other_formats_even_if_pymupdf_can_open_them():
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text x="15" y="40">Text</text></svg>'
+    with pytest.raises(ValueError, match="Expected a PDF"):
+        extract_pdf_pages(svg)
 
 
 def test_ocr_only_replaces_nonblank_or_clearly_corrupt_pages(monkeypatch):
@@ -413,6 +439,12 @@ def test_web_interpreter_does_not_call_gpt_without_primary_text(
 
 @pytest.mark.parametrize("response", [
     {"status": "incomplete", "output": []},
+    {"status": "completed", "output": [{
+        "type": "message",
+        "content": [{"type": "output_text", "text": json.dumps({
+            "operations": assessment_rows(status="UNCERTAIN"),
+        })}],
+    }]},
     {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal"}]}]},
     {"status": "completed", "output": [{
         "type": "function_call", "name": "read_pages", "call_id": "unexpected",
@@ -435,7 +467,7 @@ def test_web_interpreter_does_not_approve_an_invalid_response(website, monkeypat
     ("UNCERTAIN", 3, "verification_incomplete"),
     ("RESTRICTED", 1, "verification_incomplete"),
 ])
-def test_pdf_interpreter_reviews_all_pages_and_web_sources_once(
+def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
     legal_pdf, monkeypatch, status, page, expected
 ):
     get_text = pymupdf.Page.get_text
@@ -497,6 +529,45 @@ def test_pdf_interpreter_reviews_all_pages_and_web_sources_once(
     citation = operation["properties"]["evidence"]["items"]
     assert set(citation["required"]) == {"quote", "source_url", "page"}
     assert citation["properties"]["page"] == {"type": ["integer", "null"]}
+
+
+@pytest.mark.parametrize(("evidence_page", "decision"), [
+    (8, "authorized"),
+    (7, "verification_incomplete"),
+])
+def test_internal_review_validates_only_supplied_pages_and_retains_full_extraction(
+    monkeypatch, evidence_page, decision,
+):
+    extracted = [
+        {"page": number, "text": "Source text.", "origin": "native", "error": None}
+        for number in range(1, 21)
+    ]
+    extracted[8]["text"] = "DROITS D’AUTEUR.\nSource text."
+    extracted[10]["text"] = "Without prior"
+    extracted[11]["text"] = "written permission"
+    # A standalone edge hit does not enlarge the edge window.
+    extracted[4]["text"] = "© Publisher"
+    monkeypatch.setattr(interpreter, "extract_pdf_pages", Mock(return_value=extracted))
+    rows = assessment_rows(evidence=[{
+        "quote": "Source text.", "source_url": DOCUMENT, "page": evidence_page,
+    }])
+    respond = Mock(return_value={
+        "status": "completed", "output": [{
+            "type": "message",
+            "content": [{"type": "output_text", "text": json.dumps({"operations": rows})}],
+        }],
+    })
+    monkeypatch.setattr(interpreter, "create_response", respond)
+    web_review = interpreter.WebReview("internal_review_required", assessment_rows(), {})
+    review = interpreter.interpret_pdf_review(web_review, DOCUMENT, b"")
+
+    respond.assert_called_once()
+    supplied = json.loads(respond.call_args.args[0]["input"])["pdf"]["pages"]
+    assert supplied == [
+        extracted[number - 1] for number in [1, 2, 3, 4, 5, *range(8, 14), 16, 17, 18, 19, 20]
+    ]
+    assert review.decision == decision
+    assert review.pages is (extracted if decision == "authorized" else None)
 
 
 @pytest.mark.parametrize(("web_decision", "pages", "expected", "error"), [
