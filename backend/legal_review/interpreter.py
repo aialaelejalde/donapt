@@ -7,7 +7,7 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from backend.integrations.openai import create_response
+from backend.integrations.openai import completed_output, create_response, read_output_json, strict_object
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
@@ -86,10 +86,10 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                     "tools": tools,
                     "parallel_tool_calls": False,
                 })
-                output = _completed_output(response)
+                output = completed_output(response)
                 calls = [item for item in output if item["type"] == "function_call"]
                 if not calls:
-                    operations = validate_assessment(_read_assessment(output), _readable_texts(sources))
+                    operations = validate_assessment(read_output_json(output), _readable_texts(sources))
                     return WebReview(decide_web_review(operations), operations, sources)
 
                 if not tools or len(calls) != 1:
@@ -177,11 +177,11 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
             "text": {"format": _PDF_FORMAT},
         })
-        output = _completed_output(response)
+        output = completed_output(response)
         if any(item["type"] == "function_call" for item in output):
             raise ValueError("The PDF review does not allow tool calls.")
         operations = validate_assessment(
-            _read_assessment(output),
+            read_output_json(output),
             _readable_texts(web_review.sources),
             pdf_url=document_url,
             pdf_pages={page["page"]: page["text"] for page in selected_pages},
@@ -195,23 +195,13 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
     return PdfReview(decision, operations, pages=extracted if decision == "authorized" else None)
 
 
-def _strict_object(properties: dict) -> dict:
-    """Define the exact fields GPT must provide in a JSON object."""
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": list(properties),
-        "additionalProperties": False,
-    }
-
-
 _TEXT = {"type": "string"}
 _READ_PAGES = {
     "type": "function",
     "name": "read_pages",
     "description": "Read the requested legal sources by their available link IDs.",
     "strict": True,
-    "parameters": _strict_object({"link_ids": {"type": "array", "items": _TEXT}}),
+    "parameters": strict_object({"link_ids": {"type": "array", "items": _TEXT}}),
 }
 
 
@@ -226,12 +216,12 @@ def _assessment_format(*, internal: bool) -> dict:
         "type": "json_schema",
         "name": "legal_review",
         "strict": True,
-        "schema": _strict_object({
-            "operations": {"type": "array", "items": _strict_object({
+        "schema": strict_object({
+            "operations": {"type": "array", "items": strict_object({
                 "operation": {"type": "string", "enum": list(OPERATIONS)},
                 "status": {"type": "string", "enum": list(STATUSES)},
                 "explanation": _TEXT,
-                "evidence": {"type": "array", "items": _strict_object(citation_fields)},
+                "evidence": {"type": "array", "items": strict_object(citation_fields)},
             })},
         }),
     }
@@ -252,21 +242,6 @@ def _readable_texts(sources: dict[str, dict]) -> dict[str, str | list[str]]:
     return texts
 
 
-def _completed_output(response: dict) -> list[dict]:
-    """Check that OpenAI has returned a complete response
-    that can be used for legal review.
-    """
-    output = response.get("output")
-    if response.get("status") != "completed" or not isinstance(output, list) or not output:
-        raise ValueError("OpenAI did not complete the legal review response.")
-    if any(
-        not isinstance(item, dict) or item.get("type") not in ("reasoning", "message", "function_call")
-        for item in output
-    ):
-        raise ValueError("Unexpected item in the legal review response.")
-    return output
-
-
 def _read_link_request(call: dict) -> tuple[str, list[str]]:
     """Extract the IDs of the web sources GPT wants to consult."""
     call_id, arguments = call.get("call_id"), call.get("arguments")
@@ -281,25 +256,3 @@ def _read_link_request(call: dict) -> tuple[str, list[str]]:
     if not isinstance(link_ids, list) or not all(isinstance(link_id, str) for link_id in link_ids):
         raise ValueError("Expected a list of link IDs.")
     return call_id, link_ids
-
-
-def _read_assessment(output: list[dict]) -> object:
-    """Extract the legal assessment from GPT's response
-    and convert it into Python data.
-    """
-    parts = []
-    for item in output:
-        if item["type"] != "message":
-            continue
-        content = item.get("content")
-        if not isinstance(content, list):
-            raise ValueError("Invalid legal assessment message.")
-        for part in content:
-            if (
-                not isinstance(part, dict)
-                or part.get("type") != "output_text"
-                or not isinstance(part.get("text"), str)
-            ):
-                raise ValueError("OpenAI did not return a legal assessment.")
-            parts.append(part["text"])
-    return json.loads("".join(parts))

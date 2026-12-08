@@ -39,10 +39,10 @@ def validate_assessment(
     texts: dict[tuple[str, int | None], tuple[str, ...]] = {}
     for url, source in web_sources.items():
         fragments = [source] if isinstance(source, str) else source
-        texts[(url, None)] = tuple(_normalize_whitespace(text) for text in fragments)
+        texts[(url, None)] = tuple(" ".join(text.split()) for text in fragments)
     if pdf_url is not None and pdf_pages is not None:
         for page, text in pdf_pages.items():
-            texts[(pdf_url, page)] = (_normalize_whitespace(text),)
+            texts[(pdf_url, page)] = (" ".join(text.split()),)
 
     seen: set[str] = set()
     for row in rows:
@@ -89,10 +89,6 @@ def _validate_citation(
     if page is not None and (type(page) is not int or page < 1):
         raise ValueError("Evidence page must be a positive integer or null.")
 
-    quote = _normalize_whitespace(quote)
+    quote = " ".join(quote.split())
     if not quote or not any(quote in text for text in texts.get((url, page), ())):
         raise ValueError("Evidence does not match the cited source.")
-
-
-def _normalize_whitespace(text: str) -> str:
-    return " ".join(text.split())

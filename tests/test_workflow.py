@@ -1,10 +1,13 @@
 """Tests the complete assessment workflow and its lifecycle."""
 
+import json
 from unittest.mock import Mock, call
 
 import pytest
 import requests
 
+from backend.document_identity import identity as document_identity
+from backend.document_identity.identity import DocumentIdentity
 from backend.document_search import search as document_search
 from backend.document_search.provenance import DocumentCandidate
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
@@ -17,6 +20,8 @@ PRIMARY = "https://publisher.example/catalog"
 DOCUMENT = "https://PUBLISHER.example:443/manu%61l.pdf?edition=1#download"
 DOWNLOAD_URL = "https://publisher.example/manual.pdf?edition=1"
 PDF = b"%PDF-1.7 synthetic bytes"
+PAGES = [{"page": 1, "text": "X100 Manual", "origin": "native", "error": None}]
+MATCH = DocumentIdentity("match", "Manual for the model.", [{"page": 1, "quote": "X100 Manual"}])
 
 
 @pytest.fixture
@@ -102,7 +107,7 @@ def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decisi
     assert result.pdf_review.pages is None
 
 
-def test_document_collection_stops_at_five_and_keeps_legal_results(monkeypatch):
+def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results(monkeypatch):
     candidates = [
         DocumentCandidate(f"https://publisher.example/manual-{index}.pdf", PRIMARY, "observed_link")
         for index in range(6)
@@ -116,6 +121,8 @@ def test_document_collection_stops_at_five_and_keeps_legal_results(monkeypatch):
     review = Mock(return_value=granted)
     monkeypatch.setattr(run, "search_documents", search)
     monkeypatch.setattr(run, "run_legal_review", review)
+    identify = Mock(return_value=MATCH)
+    monkeypatch.setattr(run, "identify_document", identify)
 
     authorized = run.collect_authorized_documents("Acme", "X100", "Rev B")
 
@@ -124,10 +131,12 @@ def test_document_collection_stops_at_five_and_keeps_legal_results(monkeypatch):
         "X100",
     )
     assert review.call_args_list == [
-        call(candidate.document_url, candidate.source_url) for candidate in candidates[:5]
+        call(candidate.document_url, candidate.source_url) for candidate in candidates[:3]
     ]
-    assert [document.candidate for document in authorized] == candidates[:5]
+    assert identify.call_args_list == [call("Acme", "X100", pages)] * 3
+    assert [document.candidate for document in authorized] == candidates[:3]
     assert all(document.legal_review is granted for document in authorized)
+    assert all(document.identity is MATCH for document in authorized)
 
 
 def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(monkeypatch):
@@ -167,7 +176,8 @@ def test_document_collection_skips_unpreparable_url_and_requests_only_the_review
     monkeypatch.setattr(run, "search_documents", Mock(return_value=[bad, candidate]))
     web = Mock(return_value=WebReview("internal_review_required", [], {}))
     monkeypatch.setattr(run, "interpret_web_review", web)
-    monkeypatch.setattr(run, "interpret_pdf_review", Mock(return_value=PdfReview("authorized")))
+    monkeypatch.setattr(run, "interpret_pdf_review", Mock(return_value=PdfReview("authorized", pages=PAGES)))
+    monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
     response = requests.Response()
     response.status_code = 200
     response.headers["Content-Type"] = "application/pdf"
@@ -199,7 +209,7 @@ def test_document_collection_keeps_authorized_results_after_search_failure(monke
     discover = Mock(side_effect=[[first], [second, unavailable]])
     granted = run.LegalReviewResult(
         "authorized", WebReview("internal_review_required", [], {}),
-        pdf_review=PdfReview("authorized", [], pages=[]), pdf=PDF,
+        pdf_review=PdfReview("authorized", [], pages=PAGES), pdf=PDF,
     )
     review = Mock(side_effect=[
         granted, granted,
@@ -208,11 +218,14 @@ def test_document_collection_keeps_authorized_results_after_search_failure(monke
     monkeypatch.setattr(document_search, "search_exa", exa)
     monkeypatch.setattr(document_search, "discover_document_candidates", discover)
     monkeypatch.setattr(run, "run_legal_review", review)
+    identify = Mock(return_value=MATCH)
+    monkeypatch.setattr(run, "identify_document", identify)
 
     assert run.collect_authorized_documents("Acme", "X100") == [
-        run.AuthorizedDocument(first, granted),
-        run.AuthorizedDocument(second, granted),
+        run.AuthorizedDocument(first, granted, MATCH),
+        run.AuthorizedDocument(second, granted, MATCH),
     ]
+    assert identify.call_args_list == [call("Acme", "X100", PAGES)] * 2
     assert "Document search query 2 failed: Exa request failed." in caplog.text
     assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
     assert discover.call_count == 2
@@ -262,7 +275,8 @@ def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatc
         PageResponse(first.document_url, pdf=PDF),
         PageResponse(second.document_url, pdf=second_pdf),
     ] * 2
-    phases.internal.return_value = PdfReview("authorized")
+    phases.internal.return_value = PdfReview("authorized", pages=PAGES)
+    monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
 
     for _ in range(2):
         authorized = run.collect_authorized_documents("Acme", "X100")
@@ -280,3 +294,57 @@ def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatc
         call(passed, first.document_url, PDF),
         call(passed, second.document_url, second_pdf),
     ] * 2
+
+
+def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collection(monkeypatch, caplog):
+    candidates = [
+        DocumentCandidate(f"https://publisher.example/identity-{i}.pdf", PRIMARY, "observed_link")
+        for i in range(7)
+    ]
+    search = Mock(side_effect=[candidates[:5], candidates[5:], [], []])
+    granted = run.LegalReviewResult(
+        "authorized", WebReview("internal_review_required", [], {}),
+        pdf_review=PdfReview("authorized", pages=PAGES), pdf=PDF,
+    )
+    identify = Mock(side_effect=[
+        DocumentIdentity("mismatch", "Other model.", [{"page": 1, "quote": "Other model"}]),
+        RuntimeError("OpenAI request timed out."),
+        DocumentIdentity("not_confirmed", "Insufficient evidence.", []),
+        ValueError("Invalid identity evidence."),
+        MATCH, MATCH, MATCH,
+    ])
+    review = Mock(return_value=granted)
+    monkeypatch.setattr(run, "search_documents", search)
+    monkeypatch.setattr(run, "run_legal_review", review)
+    monkeypatch.setattr(run, "identify_document", identify)
+
+    documents = run.collect_authorized_documents("Acme", "X100")
+
+    assert [document.candidate for document in documents] == candidates[4:]
+    assert search.call_count == 2
+    assert identify.call_count == review.call_count == 7
+    assert "OpenAI request timed out." in caplog.text
+    assert "Invalid identity evidence." in caplog.text
+
+
+def test_authorized_pdf_flows_to_real_identity_stage_without_redownload(monkeypatch, phases):
+    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
+    phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
+    payload = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence}
+    gpt = Mock(return_value={"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
+    ]})
+    monkeypatch.setattr(document_identity, "create_response", gpt)
+
+    documents = run.collect_authorized_documents("Acme", "X100", "Rev B")
+
+    assert len(documents) == 1
+    assert documents[0].identity == MATCH
+    assert documents[0].legal_review.pdf is PDF
+    assert documents[0].legal_review.pdf_review.pages is PAGES
+    phases.download.assert_called_once_with(DOWNLOAD_URL)
+    gpt.assert_called_once()
+    assert json.loads(gpt.call_args.args[0]["input"]) == {
+        "manufacturer": "Acme", "model": "X100", "pages": [{"page": 1, "text": "X100 Manual"}],
+    }

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from backend.document_identity.identity import DocumentIdentity, identify_document
 from backend.document_search.download import download_pdf
 from backend.document_search.provenance import DocumentCandidate, url_deduplication_key
 from backend.document_search.search import build_document_queries, search_documents
@@ -21,7 +22,7 @@ from backend.legal_review.interpreter import (
     interpret_pdf_review,
     interpret_web_review,
 )
-from backend.settings import AUTHORIZED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
+from backend.settings import MATCHED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
 
 _LOGGER = logging.getLogger(__name__)
 _web_review_cache: ContextVar[dict[str, WebReview] | None] = ContextVar(
@@ -41,10 +42,11 @@ class LegalReviewResult:
 
 @dataclass(frozen=True)
 class AuthorizedDocument:
-    """Keep the candidate and its authorized legal review result."""
+    """Keep an authorized, identity-matched document and its evidence."""
 
     candidate: DocumentCandidate
     legal_review: LegalReviewResult
+    identity: DocumentIdentity
 
 
 def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewResult:
@@ -97,7 +99,7 @@ def _cache_web_reviews():
 def collect_authorized_documents(
     manufacturer: str, model: str, variant: str | None = None
 ) -> list[AuthorizedDocument]:
-    """Search and review candidates until five documents are authorized or queries run out."""
+    """Collect up to three authorized documents with validated matching identities."""
     authorized_documents = []
     submitted_urls = set()
     queries = build_document_queries(manufacturer, model, variant)
@@ -128,9 +130,18 @@ def collect_authorized_documents(
             submitted_urls.add(document_key)
             submitted_count += 1
             if review.decision == "authorized":
-                authorized_documents.append(AuthorizedDocument(candidate, review))
-                if len(authorized_documents) == AUTHORIZED_DOCUMENT_TARGET:
-                    return authorized_documents
+                try:
+                    if not review.pdf or not review.pdf_review or not review.pdf_review.pages:
+                        raise ValueError("Authorized PDF or page records are missing.")
+                    identity = identify_document(manufacturer, model, review.pdf_review.pages)
+                except (ValueError, RuntimeError, OSError) as error:
+                    _LOGGER.warning("Document identification failed for query %d candidate %d: %s",
+                                    query_number, submitted_count, error)
+                else:
+                    if identity.status == "match":
+                        authorized_documents.append(AuthorizedDocument(candidate, review, identity))
+                        if len(authorized_documents) == MATCHED_DOCUMENT_TARGET:
+                            return authorized_documents
             if submitted_count == MAX_REVIEWS_PER_QUERY:
                 break
 

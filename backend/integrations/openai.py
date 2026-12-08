@@ -85,3 +85,49 @@ def create_response(payload: dict) -> dict:
     if not isinstance(data, dict):
         raise RuntimeError("OpenAI returned an invalid response.")
     return data
+
+
+def strict_object(properties: dict) -> dict:
+    """Define an exact object for a Structured Outputs schema."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def completed_output(response: dict) -> list[dict]:
+    """Validate response completion and output item types."""
+    output = response.get("output")
+    if response.get("status") != "completed" or not isinstance(output, list) or not output:
+        raise ValueError("OpenAI did not complete the response.")
+    if any(
+        not isinstance(item, dict) or item.get("type") not in ("reasoning", "message", "function_call")
+        for item in output
+    ):
+        raise ValueError("Unexpected item in the OpenAI response.")
+    return output
+
+
+def read_output_json(output: list[dict]) -> object:
+    """Extract and parse the structured JSON response."""
+    parts = []
+    for item in output:
+        if item["type"] != "message":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            raise ValueError("Invalid OpenAI message.")
+        for part in content:
+            if (
+                not isinstance(part, dict)
+                or part.get("type") != "output_text"
+                or not isinstance(part.get("text"), str)
+            ):
+                raise ValueError("OpenAI did not return structured text.")
+            parts.append(part["text"])
+    try:
+        return json.loads("".join(parts))
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid OpenAI structured JSON.") from None
