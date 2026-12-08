@@ -154,12 +154,10 @@ def test_discovery_skips_failed_and_excluded_urls(web, caplog):
     assert web.fetch.call_args_list == [call(failed), call(excluded), call(page)]
 
 
-@pytest.mark.parametrize(("variant", "prefix"), [
-    (None, "Acme Medical X-100"),
-    ("Rev B", "Acme Medical X-100 Rev B"),
-])
-def test_build_document_queries_in_approved_order(variant, prefix):
-    assert search.build_document_queries("Acme Medical", "X-100", variant) == (
+@pytest.mark.parametrize("model", ["X-100", "X-100 Rev B"])
+def test_build_document_queries_in_approved_order(model):
+    prefix = f"Acme Medical {model}"
+    assert search.build_document_queries("Acme Medical", model) == (
         f"{prefix} technical specifications instructions for use operator manual service manual PDF",
         f"{prefix} service manual PDF",
         f"{prefix} technical specifications datasheet PDF",

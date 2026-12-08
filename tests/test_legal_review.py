@@ -1,6 +1,7 @@
 """Tests legal information collection, interpretation, validation and decisions."""
 
 import json
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pymupdf
@@ -349,7 +350,8 @@ def test_web_interpreter_completes_review_with_linked_sources(website, monkeypat
     primary_alias = "https://publisher.example/landing"
     privacy_alias = "https://publisher.example/privacy-mirror"
     pages.update({
-        PRIMARY: '<p>Manual download.</p><a href="/terms">Terms</a><a href="/privacy">Privacy</a>',
+        PRIMARY: (f'<p><a href="{DOCUMENT}">Manual download.</a></p>'
+                  '<a href="/terms">Terms</a><a href="/privacy">Privacy</a>'),
         terms: (
             '<a href="/licence">Licence</a><a href="/licence-mirror">Mirror</a>'
             '<a href="/landing">Landing</a><a href="/privacy-mirror">Privacy mirror</a>'
@@ -365,28 +367,52 @@ def test_web_interpreter_completes_review_with_linked_sources(website, monkeypat
         {"page": 2, "text": None, "origin": None, "error": "ocr_timeout"},
     ]
     monkeypatch.setattr(collector, "extract_pdf_pages", lambda _: linked_pages)
+    reasoning = {"type": "reasoning", "id": "rs_first", "summary": [], "encrypted_content": "opaque"}
 
     def respond(payload):
         if request.call_count == 1:
             assert [tool["name"] for tool in payload["tools"]] == ["read_pages"]
             ids = json.loads(payload["input"][0]["content"])["available_link_ids"]
             return {"status": "completed", "output": [{
+                **reasoning,
+            }, {
                 "type": "function_call", "name": "read_pages", "call_id": "first",
                 "arguments": json.dumps({"link_ids": ids}),
             }]}
         if request.call_count == 2:
-            ids = json.loads(payload["input"][-1]["output"])["available_link_ids"]
+            assert [tool["name"] for tool in payload["tools"]] == ["read_pages"]
+            assert payload["input"][1] == reasoning
+            previous = json.loads(payload["input"][-1]["output"])
+            assert len(previous["results"][0]["links"]) == 4
+            ids = previous["available_link_ids"]
             assert len(ids) == 4
             return {"status": "completed", "output": [{
                 "type": "function_call", "name": "read_pages", "call_id": "second",
                 "arguments": json.dumps({"link_ids": ids}),
             }]}
         assert payload["tools"] == []
-        assert payload["input"][-1]["call_id"] == "second"
-        [linked] = [
-            source for source in json.loads(payload["input"][-1]["output"])["results"]
-            if source.get("pages")
+        assert payload["input"][1] == reasoning
+        assert [(item["type"], item["call_id"]) for item in payload["input"][2:]] == [
+            ("function_call", "first"), ("function_call_output", "first"),
+            ("function_call", "second"), ("function_call_output", "second"),
         ]
+        evidence = json.loads(payload["input"][0]["content"])
+        assert evidence["target_document"] == DOCUMENT and evidence["primary_url"] == PRIMARY
+        assert "available_link_ids" not in evidence
+        supplied = {source["url"]: source for source in evidence["web_sources"]}
+        assert set(supplied) == {PRIMARY, terms, privacy, license_url}
+        assert all(not {"id", "depth", "links"} & source.keys() for source in supplied.values())
+        assert supplied[PRIMARY]["text"].startswith("Manual download.")
+        [download] = supplied[PRIMARY]["download_links"]
+        assert download["download_contexts"][0]["text"] == "Manual download."
+        assert supplied[privacy]["text"] == "Recovered privacy policy."
+        assert {link["url"] for group in evidence["web_references"] for link in group["links"]} >= {license_url, terms}
+        for item in payload["input"][3::2]:
+            receipt = json.loads(item["output"])
+            assert set(receipt) == {"results"}
+            assert all(result.keys() <= {"url", "error"} for result in receipt["results"])
+        assert {"url": privacy, "error": "http_403"} in json.loads(payload["input"][3]["output"])["results"]
+        linked = supplied[license_url]
         assert linked["pages"] == linked_pages
         rows = assessment_rows(
             status="RESTRICTED",
@@ -479,16 +505,41 @@ def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
         pdf_extraction, "recognize_text", lambda *args, **kwargs: ("Personal use only.", None)
     )
     unavailable_url = "https://publisher.example/terms"
-    sources = {
-        PRIMARY: {"url": PRIMARY, "text": "Manual download.", "links": [], "error": None},
-        unavailable_url: {"url": unavailable_url, "text": None, "links": [], "error": "http_403"},
+    exception_url = "https://publisher.example/supplement.pdf"
+    reference = {"url": exception_url, "labels": ["Supplement 4"]}
+    download = {
+        "url": DOCUMENT, "labels": ["Manual"], "target_document": True,
+        "download_contexts": [{"label": "Manual", "heading": "Device", "text": "Manual download."}],
     }
-    web_review = interpreter.WebReview("internal_review_required", assessment_rows(), sources)
+    exception = "Internal assessment is permitted for the target manual."
+    sources = {
+        PRIMARY: {"url": PRIMARY, "text": "Manual download.", "links": [download, {**reference, "id": "7"}],
+                  "depth": 1, "error": None},
+        unavailable_url: {"url": unavailable_url, "text": None, "links": [], "depth": 2, "error": "http_403"},
+        exception_url: {
+            "url": exception_url, "text": None, "links": [], "depth": 2, "id": "7",
+            "pages": [{"page": 1, "text": exception, "origin": "native", "error": None},
+                      {"page": 2, "text": None, "origin": None, "error": "ocr_timeout"}],
+            "error": "pdf_extraction_incomplete",
+        },
+    }
+    other_url = "https://publisher.example/catalog"
+    sources[other_url] = {"url": other_url, "text": "Reference for this catalog.", "depth": 2,
+                          "links": [{**reference, "id": "7"}], "error": None}
+    original = deepcopy(sources)
+    preliminary = validate_assessment({"operations": assessment_rows(
+        explanation="The download page was reviewed.",
+        evidence=[{"quote": "Manual download.", "source_url": PRIMARY}],
+    )}, {PRIMARY: "Manual download."})
+    web_review = interpreter.WebReview("internal_review_required", preliminary, sources)
     rows = assessment_rows(status=status, evidence=[
         {"quote": "Personal use only.", "source_url": DOCUMENT, "page": page},
         {"quote": "First page.", "source_url": DOCUMENT, "page": 1},
         {"quote": "Manual download.", "source_url": PRIMARY, "page": None},
     ])
+    if status == "ALLOWED":
+        rows[0]["explanation"] = "The supplement documents an exception to the general restriction."
+        rows[0]["evidence"].append({"quote": exception, "source_url": exception_url, "page": None})
     respond = Mock(return_value={
         "status": "completed", "output": [{
             "type": "message",
@@ -512,6 +563,7 @@ def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
     assert review.decision == expected
     assert review.operations == (rows if page == 3 else None)
     assert review.pages is (extracted[0] if expected == "authorized" else None)
+    assert sources == original
     respond.assert_called_once()
     request = respond.call_args.args[0]
     assert not request.get("tools")
@@ -521,7 +573,15 @@ def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
             {"page": 2, "text": "", "origin": "native", "error": None},
             {"page": 3, "text": "Personal use only.", "origin": "ocr", "error": None},
         ]},
-        "web_sources": list(sources.values()),
+        "web_assessment": preliminary,
+        "web_sources": [
+            {"url": PRIMARY, "text": "Manual download.", "error": None, "download_links": [download]},
+            {"url": unavailable_url, "text": None, "error": "http_403"},
+            {"url": exception_url, "text": None, "pages": original[exception_url]["pages"],
+             "error": "pdf_extraction_incomplete"},
+            {"url": other_url, "text": "Reference for this catalog.", "error": None},
+        ],
+        "web_references": [{"source_urls": [PRIMARY, other_url], "links": [reference]}],
     }
     output_format = request["text"]["format"]
     assert output_format["strict"]
@@ -529,6 +589,26 @@ def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
     citation = operation["properties"]["evidence"]["items"]
     assert set(citation["required"]) == {"quote", "source_url", "page"}
     assert citation["properties"]["page"] == {"type": ["integer", "null"]}
+
+
+def test_internal_review_does_not_accept_preliminary_explanation_as_a_quote(monkeypatch, legal_pdf):
+    explanation = "This explanation is not in the original source."
+    source = {"url": PRIMARY, "text": "Download offered."}
+    preliminary = validate_assessment({"operations": assessment_rows(
+        explanation=explanation, evidence=[{"quote": "Download offered.", "source_url": PRIMARY}],
+    )}, {PRIMARY: source["text"]})
+    simulated = assessment_rows(evidence=[{"quote": explanation, "source_url": PRIMARY, "page": None}])
+    monkeypatch.setattr(interpreter, "create_response", lambda _: {
+        "status": "completed", "output": [{
+            "type": "message",
+            "content": [{"type": "output_text", "text": json.dumps({"operations": simulated})}],
+        }],
+    })
+    result = interpreter.interpret_pdf_review(
+        interpreter.WebReview("internal_review_required", preliminary, {PRIMARY: source}), DOCUMENT, legal_pdf,
+    )
+    assert result.decision == "verification_incomplete"
+    assert result.error == "Evidence does not match the cited source."
 
 
 @pytest.mark.parametrize(("evidence_page", "decision"), [

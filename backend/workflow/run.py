@@ -3,50 +3,154 @@
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from typing import Literal
 
-from backend.document_identity.identity import DocumentIdentity, identify_document
+from backend.document_identity.identity import DocumentVariant, identify_document, model_comparison_key
+from backend.document_search.collection import (
+    AuthorizedDocument,
+    CandidateRecord,
+    DocumentCollection,
+    LegalReviewResult,
+)
 from backend.document_search.download import download_pdf
-from backend.document_search.provenance import DocumentCandidate, url_deduplication_key
 from backend.document_search.search import build_document_queries, search_documents
 from backend.integrations.public_web import (
     UnsafeAddress,
     cache_web_requests,
     page_url,
     prepare_https_url,
-    validated_https_hostname,
 )
 from backend.legal_review.interpreter import (
-    PdfReview,
     WebReview,
     interpret_pdf_review,
     interpret_web_review,
 )
-from backend.settings import MATCHED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
 
-_LOGGER = logging.getLogger(__name__)
-_web_review_cache: ContextVar[dict[str, WebReview] | None] = ContextVar(
+_web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
 )
+_LOGGER = logging.getLogger(__name__)
+_REPEATED_MODEL_MESSAGE = "Please enter a more specific model or version, or select “I don't know”."
 
 
-@dataclass(frozen=True)
-class LegalReviewResult:
+class AssessmentWorkflow:
+    """Keep one assessment's model and resumable document collection."""
 
-    decision: str
-    web_review: WebReview
-    download_error: str | None = None
-    pdf_review: PdfReview | None = None
-    pdf: bytes | None = None
+    def __init__(self, manufacturer: str, model: str):
+        self.manufacturer = manufacturer
+        self.model = model
+        self.variant_status: Literal["not_specified", "specified", "unknown"] = "not_specified"
+        self.pending_variants: tuple[DocumentVariant, ...] = ()
+        self.search_status: Literal["pending", "completed", "partial", "technical_error"] = "pending"
+        self.complete = False
+        self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
+        self._accepted_models = {model_comparison_key(model)}
+        self._offered: dict[str, set[str]] = {}
+        self._web_cache = {}
+        self._legal_cache: dict[tuple[str, str], WebReview] = {}
+        self._collection = DocumentCollection(
+            manufacturer, model, build_document_queries, search_documents,
+        )
 
+    @property
+    def documents(self) -> tuple[AuthorizedDocument, ...]:
+        """Provide documents for extraction only after collection is complete."""
+        if not self.complete:
+            raise RuntimeError("Document collection is not complete.")
+        return self._collection.matches
 
-@dataclass(frozen=True)
-class AuthorizedDocument:
-    """Keep an authorized, identity-matched document and its evidence."""
+    @property
+    def variants(self) -> tuple[DocumentVariant, ...]:
+        """Return deduplicated documentary refinements for the current model."""
+        return tuple(variant for _, variant in self._variants.values())
 
-    candidate: DocumentCandidate
-    legal_review: LegalReviewResult
-    identity: DocumentIdentity
+    @property
+    def variant_sources(self) -> tuple[tuple[AuthorizedDocument, DocumentVariant], ...]:
+        """Retain the source PDF for each variant's physical page citations."""
+        return tuple(self._variants.values())
+
+    def advance(self) -> tuple[DocumentVariant, ...]:
+        """Advance until clarification is required or document collection completes."""
+        if self.pending_variants or self.complete:
+            return self.pending_variants
+        current = model_comparison_key(self.model)
+        with cache_web_requests(self._web_cache), _cache_web_reviews(self._legal_cache):
+            while not self._collection.target_reached and (record := self._collection.next_candidate()):
+                document = self._process_candidate(record)
+                if document is None:
+                    continue
+                for variant in document.identity.variants:
+                    key = model_comparison_key(variant.name)
+                    if key and key not in self._accepted_models:
+                        self._variants.setdefault(key, (document, variant))
+                if self.variant_status == "unknown":
+                    continue
+                offered = self._offered.setdefault(current, set())
+                if self._variants.keys() - offered:
+                    self.pending_variants = self.variants
+                    offered.update(self._variants)
+                    return self.pending_variants
+        if self._collection.target_reached or not self._collection.failed_queries:
+            self.search_status = "completed"
+        elif self._collection.successful_queries:
+            self.search_status = "partial"
+        else:
+            self.search_status = "technical_error"
+        self.complete = True
+        self._web_cache.clear()
+        self._legal_cache.clear()
+        return ()
+
+    def respond_to_clarification(
+        self, choice: Literal["detected", "other", "unknown"], model: str | None = None
+    ) -> tuple[DocumentVariant, ...]:
+        """Apply a valid response and resume until the next pause or completion."""
+        if not self.pending_variants:
+            raise RuntimeError("No model clarification is pending.")
+        if choice == "unknown":
+            self.variant_status = "unknown"
+        else:
+            if choice not in ("detected", "other"):
+                raise ValueError("Invalid model clarification choice.")
+            if model is None or not model.strip():
+                raise ValueError("This field is required.")
+            key = model_comparison_key(model)
+            if key in self._accepted_models:
+                raise ValueError(_REPEATED_MODEL_MESSAGE)
+            if choice == "detected" and model not in {variant.name for variant in self.pending_variants}:
+                raise ValueError("Select one of the offered model names.")
+            self.model = model
+            self._accepted_models.add(key)
+            self.variant_status = "specified"
+            self._variants.clear()
+            self._collection.change_model(model)
+        self.pending_variants = ()
+        return self.advance()
+
+    def _process_candidate(self, record: CandidateRecord) -> AuthorizedDocument | None:
+        """Process a candidate by performing or reusing legal and identity reviews."""
+        legal = record.legal_review
+        if legal is None:
+            candidate = record.candidate
+            try:
+                legal = run_legal_review(candidate.document_url, candidate.source_url)
+            except UnsafeAddress:
+                _LOGGER.info("Skipping candidate whose URL could not be prepared for HTTPS.")
+                return None
+            self._collection.record_legal_review(record, legal)
+        if legal.decision != "authorized":
+            return None
+        if self.model in record.identities:
+            identity = record.identities[self.model]
+        else:
+            identity = None
+            try:
+                if not legal.pdf or not legal.pdf_review or not legal.pdf_review.pages:
+                    raise ValueError("Authorized PDF or page records are missing.")
+                identity = identify_document(self.manufacturer, self.model, legal.pdf_review.pages)
+            except (ValueError, RuntimeError, OSError) as error:
+                _LOGGER.warning("Document identification failed: %s", error)
+        return self._collection.record_identity(record, identity)
 
 
 def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewResult:
@@ -83,78 +187,22 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
 
 
 @contextmanager
-def _cache_web_reviews():
+def _cache_web_reviews(cache: dict[tuple[str, str], WebReview]):
     """Keep web reviews only for the current equipment assessment."""
-    cache = {}
     token = _web_review_cache.set(cache)
     try:
         yield
     finally:
-        cache.clear()
         _web_review_cache.reset(token)
 
 
-@cache_web_requests()
-@_cache_web_reviews()
-def collect_authorized_documents(
-    manufacturer: str, model: str, variant: str | None = None
-) -> list[AuthorizedDocument]:
-    """Collect up to three authorized documents with validated matching identities."""
-    authorized_documents = []
-    submitted_urls = set()
-    queries = build_document_queries(manufacturer, model, variant)
-    for query_number, query in enumerate(queries, start=1):
-        try:
-            candidates = search_documents(query, model)
-        except (RuntimeError, ValueError) as error:
-            _LOGGER.warning("Document search query %d failed: %s", query_number, error)
-            continue
-
-        submitted_count = 0
-        for candidate in candidates:
-            try:
-                validated_https_hostname(candidate.document_url)
-                validated_https_hostname(candidate.source_url)
-            except (UnsafeAddress, ValueError):
-                _LOGGER.info("Skipping candidate with an invalid document or source URL.")
-                continue
-            document_key = url_deduplication_key(candidate.document_url)
-            if document_key in submitted_urls:
-                continue
-
-            try:
-                review = run_legal_review(candidate.document_url, candidate.source_url)
-            except UnsafeAddress:
-                _LOGGER.info("Skipping candidate whose URL could not be prepared for HTTPS.")
-                continue
-            submitted_urls.add(document_key)
-            submitted_count += 1
-            if review.decision == "authorized":
-                try:
-                    if not review.pdf or not review.pdf_review or not review.pdf_review.pages:
-                        raise ValueError("Authorized PDF or page records are missing.")
-                    identity = identify_document(manufacturer, model, review.pdf_review.pages)
-                except (ValueError, RuntimeError, OSError) as error:
-                    _LOGGER.warning("Document identification failed for query %d candidate %d: %s",
-                                    query_number, submitted_count, error)
-                else:
-                    if identity.status == "match":
-                        authorized_documents.append(AuthorizedDocument(candidate, review, identity))
-                        if len(authorized_documents) == MATCHED_DOCUMENT_TARGET:
-                            return authorized_documents
-            if submitted_count == MAX_REVIEWS_PER_QUERY:
-                break
-
-    return authorized_documents
-
-
 def _get_web_review(primary_url: str | None, document_url: str) -> WebReview:
-    """Perform a web legal review or reuse a cached one."""
+    """Reuse a web decision only for the same source and prepared PDF."""
     cache = _web_review_cache.get()
     if cache is None or primary_url is None:
         return interpret_web_review(primary_url, document_url)
 
-    source_key = page_url(primary_url)
-    if source_key not in cache:
-        cache[source_key] = interpret_web_review(primary_url, document_url)
-    return cache[source_key]
+    key = (page_url(primary_url), document_url)
+    if key not in cache:
+        cache[key] = interpret_web_review(primary_url, document_url)
+    return cache[key]

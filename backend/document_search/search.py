@@ -20,12 +20,10 @@ _QUERY_SUFFIXES = (
 
 
 def build_document_queries(
-    manufacturer: str, model: str, variant: str | None = None
+    manufacturer: str, model: str
 ) -> tuple[str, ...]:
     """Build the four queries in order."""
     equipment = f"{manufacturer} {model}"
-    if variant:
-        equipment = f"{equipment} {variant}"
     return tuple(f"{equipment} {suffix}" for suffix in _QUERY_SUFFIXES)
 
 

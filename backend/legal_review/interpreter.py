@@ -23,6 +23,11 @@ from backend.settings import (
 
 _WEB_PROMPT = Path(__file__).with_name("prompts") / "legal_review_web.txt"
 _PDF_PROMPT = _WEB_PROMPT.with_name("legal_review_pdf.txt")
+_FINAL_WEB_INPUT_NOTE = (
+    "\n\nIn this final turn, web_sources contains the collected evidence. "
+    "Each web_references group lists the source URLs where its links appeared. "
+    "A link is not evidence of what an unread destination says."
+)
 
 
 @dataclass(frozen=True)
@@ -75,11 +80,12 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
         try:
             for turn in range(1, LEGAL_MAX_WEB_GENERATIONS + 1):
                 tools = [_READ_PAGES] if available_ids and turn < LEGAL_MAX_WEB_GENERATIONS else []
+                final_turn = turn == LEGAL_MAX_WEB_GENERATIONS
                 response = create_response({
                     "model": LEGAL_MODEL,
                     "reasoning": {"effort": LEGAL_REASONING_EFFORT},
-                    "instructions": instructions,
-                    "input": context,
+                    "instructions": instructions + _FINAL_WEB_INPUT_NOTE if final_turn else instructions,
+                    "input": _final_web_context(context, sources) if final_turn else context,
                     "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
                     "include": ["reasoning.encrypted_content"],
                     "text": {"format": _WEB_FORMAT},
@@ -161,6 +167,7 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
         )
 
     selected_pages = select_legal_pages(extracted)
+    web_sources, web_references = _project_web_evidence(web_review.sources)
     instructions = _PDF_PROMPT.read_text(encoding="utf-8")
     try:
         response = create_response({
@@ -172,8 +179,10 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
                     "url": document_url,
                     "pages": selected_pages,
                 },
-                "web_sources": list(web_review.sources.values()),
-            }, ensure_ascii=False),
+                "web_assessment": web_review.operations,
+                "web_sources": list(web_sources.values()),
+                "web_references": web_references,
+            }, ensure_ascii=False, separators=(",", ":")),
             "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
             "text": {"format": _PDF_FORMAT},
         })
@@ -182,7 +191,7 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             raise ValueError("The PDF review does not allow tool calls.")
         operations = validate_assessment(
             read_output_json(output),
-            _readable_texts(web_review.sources),
+            _readable_texts(web_sources),
             pdf_url=document_url,
             pdf_pages={page["page"]: page["text"] for page in selected_pages},
         )
@@ -193,6 +202,57 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
         )
     decision = decide_pdf_review(web_decision, operations, pdf_text_available=True)
     return PdfReview(decision, operations, pages=extracted if decision == "authorized" else None)
+
+
+def _final_web_context(context: list[dict], sources: dict[str, dict]) -> list[dict]:
+    """Build the final web review request with all collected evidence,
+    without repeating source content or navigation options."""
+    initial = json.loads(context[0]["content"])
+    web_sources, web_references = _project_web_evidence(sources)
+    items = [{"role": "user", "content": json.dumps({
+        "target_document": initial["target_document"],
+        "primary_url": initial["primary"]["url"],
+        "web_sources": list(web_sources.values()),
+        "web_references": web_references,
+    }, ensure_ascii=False, separators=(",", ":"))}]
+    for item in context[1:]:
+        if item["type"] == "function_call_output":
+            results = json.loads(item["output"])["results"]
+            receipts = [
+                {key: result[key] for key in ("url", "error") if key in result}
+                for result in results
+            ]
+            item = {**item, "output": json.dumps({"results": receipts}, ensure_ascii=False, separators=(",", ":"))}
+        items.append(item)
+    return items
+
+
+def _project_web_evidence(sources: dict[str, dict]) -> tuple[dict[str, dict], list[dict]]:
+    """Remove navigation metadata and group duplicate links while
+    preserving source text and link origins."""
+    projected = {}
+    references = {}
+    for url, source in sources.items():
+        evidence = {key: value for key, value in source.items() if key not in {"id", "depth", "links"}}
+        download_links = []
+        for link in source.get("links", ()):
+            reference = {key: value for key, value in link.items() if key != "id"}
+            if reference.get("target_document"):
+                download_links.append(reference)
+                continue
+            key = json.dumps(reference, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            _, origins = references.setdefault(key, (reference, {}))
+            origins[url] = None
+        if download_links:
+            evidence["download_links"] = download_links
+        projected[url] = evidence
+
+    links_by_origins = {}
+    for reference, origins in references.values():
+        links_by_origins.setdefault(tuple(origins), []).append(reference)
+    return projected, [
+        {"source_urls": origins, "links": links} for origins, links in links_by_origins.items()
+    ]
 
 
 _TEXT = {"type": "string"}

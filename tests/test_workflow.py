@@ -3,16 +3,19 @@
 import json
 from unittest.mock import Mock, call
 
+import pymupdf
 import pytest
 import requests
 
 from backend.document_identity import identity as document_identity
-from backend.document_identity.identity import DocumentIdentity
+from backend.document_identity.identity import DocumentIdentity, DocumentVariant
 from backend.document_search import search as document_search
+from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
 from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
+from backend.legal_review.validator import OPERATIONS
 from backend.workflow import run
 
 
@@ -107,6 +110,13 @@ def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decisi
     assert result.pdf_review.pages is None
 
 
+def finish_assessment(model="X100"):
+    assessment = run.AssessmentWorkflow("Acme", model)
+    assert assessment.advance() == ()
+    assert assessment.complete
+    return assessment
+
+
 def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results(monkeypatch):
     candidates = [
         DocumentCandidate(f"https://publisher.example/manual-{index}.pdf", PRIMARY, "observed_link")
@@ -124,16 +134,18 @@ def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results
     identify = Mock(return_value=MATCH)
     monkeypatch.setattr(run, "identify_document", identify)
 
-    authorized = run.collect_authorized_documents("Acme", "X100", "Rev B")
+    assessment = finish_assessment("X100 Rev B")
+    assert assessment.search_status == "completed"
+    authorized = assessment.documents
 
     search.assert_called_once_with(
         "Acme X100 Rev B technical specifications instructions for use operator manual service manual PDF",
-        "X100",
+        "X100 Rev B",
     )
     assert review.call_args_list == [
         call(candidate.document_url, candidate.source_url) for candidate in candidates[:3]
     ]
-    assert identify.call_args_list == [call("Acme", "X100", pages)] * 3
+    assert identify.call_args_list == [call("Acme", "X100 Rev B", pages)] * 3
     assert [document.candidate for document in authorized] == candidates[:3]
     assert all(document.legal_review is granted for document in authorized)
     assert all(document.identity is MATCH for document in authorized)
@@ -157,7 +169,7 @@ def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(mon
     monkeypatch.setattr(run, "search_documents", search)
     monkeypatch.setattr(run, "run_legal_review", review)
 
-    assert run.collect_authorized_documents("Acme", "X100") == []
+    assert finish_assessment().documents == ()
 
     assert search.call_args_list == [
         call(query, "X100") for query in run.build_document_queries("Acme", "X100")
@@ -187,7 +199,7 @@ def test_document_collection_skips_unpreparable_url_and_requests_only_the_review
     monkeypatch.setattr(PublicHttpsAdapter, "send", send)
 
     with caplog.at_level("INFO", logger=run.__name__):
-        authorized = run.collect_authorized_documents("Acme", "X100")
+        authorized = finish_assessment().documents
 
     assert "URL could not be prepared" in caplog.text
     assert [item.candidate for item in authorized] == [candidate]
@@ -221,10 +233,12 @@ def test_document_collection_keeps_authorized_results_after_search_failure(monke
     identify = Mock(return_value=MATCH)
     monkeypatch.setattr(run, "identify_document", identify)
 
-    assert run.collect_authorized_documents("Acme", "X100") == [
+    assessment = finish_assessment()
+    assert assessment.search_status == "partial"
+    assert assessment.documents == (
         run.AuthorizedDocument(first, granted, MATCH),
         run.AuthorizedDocument(second, granted, MATCH),
-    ]
+    )
     assert identify.call_args_list == [call("Acme", "X100", PAGES)] * 2
     assert "Document search query 2 failed: Exa request failed." in caplog.text
     assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
@@ -234,7 +248,21 @@ def test_document_collection_keeps_authorized_results_after_search_failure(monke
     ]
 
 
-def test_document_collection_reuses_failed_web_review_without_downloading(monkeypatch):
+@pytest.mark.parametrize(("successful_queries", "expected"), [
+    (0, "technical_error"), (1, "partial"), (4, "completed"),
+])
+def test_empty_search_outcome_distinguishes_failed_queries(monkeypatch, successful_queries, expected):
+    exa = Mock(side_effect=[[]] * successful_queries + [RuntimeError("Exa unavailable.")] * (4 - successful_queries))
+    monkeypatch.setattr(document_search, "search_exa", exa)
+
+    assessment = finish_assessment()
+
+    assert assessment.search_status == expected
+    assert assessment.documents == ()
+    assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
+
+
+def test_document_collection_shares_html_but_not_failed_review_between_pdfs(monkeypatch):
     results = [{"url": PRIMARY}]
     exa = Mock(side_effect=[results, results, [], []])
     monkeypatch.setattr(document_search, "search_exa", exa)
@@ -250,14 +278,14 @@ def test_document_collection_reuses_failed_web_review_without_downloading(monkey
     download = Mock()
     monkeypatch.setattr(run, "download_pdf", download)
 
-    assert run.collect_authorized_documents("Acme", "X100") == []
+    assert finish_assessment().documents == ()
 
     assert [request.args[0].url for request in send.call_args_list] == [PRIMARY]
-    gpt.assert_called_once()
+    assert gpt.call_count == 2
     download.assert_not_called()
 
 
-def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatch, phases):
+def test_document_collection_preserves_review_order_across_evaluations(monkeypatch, phases):
     first = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     second = DocumentCandidate(
         "https://publisher.example/second.pdf", f"{PRIMARY}#manuals", "observed_link"
@@ -269,7 +297,7 @@ def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatc
     monkeypatch.setattr(run, "search_documents", search)
     passed = WebReview("internal_review_required", [], {PRIMARY: {"text": "Download terms"}})
     restricted = WebReview("restricted", None, {})
-    phases.web.side_effect = [passed, restricted] * 2
+    phases.web.side_effect = [passed, restricted, passed] * 2
     second_pdf = b"%PDF-1.7 another document"
     phases.download.side_effect = [
         PageResponse(first.document_url, pdf=PDF),
@@ -279,13 +307,14 @@ def test_document_collection_reuses_web_evidence_but_reviews_each_pdf(monkeypatc
     monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
 
     for _ in range(2):
-        authorized = run.collect_authorized_documents("Acme", "X100")
+        authorized = finish_assessment().documents
         assert [document.candidate for document in authorized] == [first, second]
         assert all(document.legal_review.web_review is passed for document in authorized)
 
     assert phases.web.call_args_list == [
         call(first.source_url, first.document_url),
         call(other_source.source_url, other_source.document_url),
+        call(run.prepare_https_url(second.source_url), second.document_url),
     ] * 2
     assert phases.download.call_args_list == [
         call(first.document_url), call(second.document_url),
@@ -301,7 +330,7 @@ def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collecti
         DocumentCandidate(f"https://publisher.example/identity-{i}.pdf", PRIMARY, "observed_link")
         for i in range(7)
     ]
-    search = Mock(side_effect=[candidates[:5], candidates[5:], [], []])
+    search = Mock(side_effect=[RuntimeError("Exa unavailable."), candidates[:5], candidates[5:], []])
     granted = run.LegalReviewResult(
         "authorized", WebReview("internal_review_required", [], {}),
         pdf_review=PdfReview("authorized", pages=PAGES), pdf=PDF,
@@ -318,10 +347,12 @@ def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collecti
     monkeypatch.setattr(run, "run_legal_review", review)
     monkeypatch.setattr(run, "identify_document", identify)
 
-    documents = run.collect_authorized_documents("Acme", "X100")
+    assessment = finish_assessment()
+    assert assessment.search_status == "completed"
+    documents = assessment.documents
 
     assert [document.candidate for document in documents] == candidates[4:]
-    assert search.call_count == 2
+    assert search.call_count == 3
     assert identify.call_count == review.call_count == 7
     assert "OpenAI request timed out." in caplog.text
     assert "Invalid identity evidence." in caplog.text
@@ -331,13 +362,13 @@ def test_authorized_pdf_flows_to_real_identity_stage_without_redownload(monkeypa
     candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
     phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
-    payload = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence}
+    payload = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence, "variants": []}
     gpt = Mock(return_value={"status": "completed", "output": [
         {"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
     ]})
     monkeypatch.setattr(document_identity, "create_response", gpt)
 
-    documents = run.collect_authorized_documents("Acme", "X100", "Rev B")
+    documents = finish_assessment().documents
 
     assert len(documents) == 1
     assert documents[0].identity == MATCH
@@ -348,3 +379,357 @@ def test_authorized_pdf_flows_to_real_identity_stage_without_redownload(monkeypa
     assert json.loads(gpt.call_args.args[0]["input"]) == {
         "manufacturer": "Acme", "model": "X100", "pages": [{"page": 1, "text": "X100 Manual"}],
     }
+
+
+@pytest.fixture
+def collection(monkeypatch):
+    candidates = [
+        DocumentCandidate(f"https://publisher.example/variant-{i}.pdf", PRIMARY, "observed_link")
+        for i in range(8)
+    ]
+    granted = run.LegalReviewResult(
+        "authorized", WebReview("internal_review_required", [], {}),
+        pdf_review=PdfReview("authorized", [], pages=PAGES), pdf=PDF,
+    )
+    search = Mock()
+    review = Mock(return_value=granted)
+    identify = Mock()
+    monkeypatch.setattr(run, "search_documents", search)
+    monkeypatch.setattr(run, "run_legal_review", review)
+    monkeypatch.setattr(run, "identify_document", identify)
+    return candidates, search, review, identify
+
+
+def _match_with_variants(*names):
+    return DocumentIdentity("match", MATCH.reason, MATCH.evidence,
+                            tuple(DocumentVariant(name, MATCH.evidence) for name in names))
+
+
+def test_clarification_has_priority_on_third_match_and_unknown_releases_handoff(collection):
+    candidates, search, review, identify = collection
+    search.return_value = candidates
+    identify.side_effect = [MATCH, MATCH, _match_with_variants("X100-A")]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert [option.name for option in assessment.advance()] == ["X100-A"]
+    assert assessment.advance() == assessment.pending_variants
+    with pytest.raises(RuntimeError, match="not complete"):
+        _ = assessment.documents
+    assert review.call_count == identify.call_count == 3
+
+    assert assessment.respond_to_clarification("unknown") == ()
+    assert assessment.variant_status == "unknown"
+    assert assessment.model == "X100"
+    assert [result.candidate for result in assessment.documents] == candidates[:3]
+    search.assert_called_once()
+    assert review.call_count == identify.call_count == 3
+
+
+def test_unknown_resumes_query_cursor_and_keeps_later_variant_evidence(collection):
+    candidates, search, review, identify = collection
+    search.side_effect = [candidates[:6], candidates[6:], [], []]
+    absent = DocumentIdentity("not_confirmed", "Not enough evidence.", [])
+    identify.side_effect = [
+        _match_with_variants("X100-A", "x100 / a", "X-100"),
+        absent, absent, absent, absent, _match_with_variants("X100-B"), MATCH,
+    ]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert [option.name for option in assessment.advance()] == ["X100-A"]
+    assert review.call_count == 1
+    assert assessment.respond_to_clarification("unknown") == ()
+
+    assert [result.candidate for result in assessment.documents] == [
+        candidates[0], candidates[6], candidates[7],
+    ]
+    assert [variant.name for variant in assessment.variants] == ["X100-A", "X100-B"]
+    assert [document.candidate for document, _ in assessment.variant_sources] == [
+        candidates[0], candidates[6],
+    ]
+    assert [entry.args[0] for entry in review.call_args_list] == [
+        candidate.document_url for candidate in [*candidates[:5], *candidates[6:]]
+    ]
+    assert search.call_count == 2
+    assert identify.call_args_list == [call("Acme", "X100", PAGES)] * 7
+
+
+def test_model_update_reevaluates_prior_matches_and_uncertain_documents_then_restarts(collection):
+    candidates, search, review, identify = collection
+    search.side_effect = [[], candidates[:5], [*candidates[:4], *candidates[5:]], [], [], []]
+    variant = DocumentVariant("X100-A", MATCH.evidence)
+    absent = DocumentIdentity("not_confirmed", "Not enough evidence.", [], (variant,))
+    mismatch = DocumentIdentity("mismatch", "Other model.", MATCH.evidence, (variant,))
+    identify.side_effect = [
+        mismatch, absent, MATCH, _match_with_variants("X100-A"),
+        MATCH, absent, MATCH, MATCH,
+    ]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert assessment.advance() == (variant,)
+    assert identify.call_count == 4
+    for model, error in (("  ", "This field is required"), ("x/100", "more specific model")):
+        with pytest.raises(ValueError, match=error):
+            assessment.respond_to_clarification("other", model)
+        assert assessment.model == "X100"
+        assert assessment.variant_status == "not_specified"
+        assert assessment.pending_variants == (variant,)
+        assert identify.call_count == 4
+
+    assert assessment.respond_to_clarification("detected", "X100-A") == ()
+    assert assessment.variant_status == "specified"
+    assert assessment.model == "X100-A"
+    assert [document.candidate for document in assessment.documents] == [
+        candidates[1], candidates[3], candidates[5],
+    ]
+    assert identify.call_args_list == [
+        *([call("Acme", "X100", PAGES)] * 4),
+        *([call("Acme", "X100-A", PAGES)] * 4),
+    ]
+    assert search.call_args_list[-1] == call(run.build_document_queries("Acme", "X100-A")[0], "X100-A")
+    assert review.call_args_list == [
+        call(candidate.document_url, candidate.source_url) for candidate in [*candidates[:4], candidates[5]]
+    ]
+
+
+def test_successive_refinements_reject_all_previously_accepted_names(collection):
+    candidates, search, review, identify = collection
+    search.return_value = [candidates[0]]
+    identify.side_effect = [
+        _match_with_variants("X100-A"),
+        _match_with_variants("X100", "X100-A1"),
+        _match_with_variants("x / 100", "X100-A", "X100-A1", "X100-A1B"),
+    ]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert [option.name for option in assessment.advance()] == ["X100-A"]
+    assert [option.name for option in assessment.respond_to_clarification("detected", "X100-A")] == ["X100-A1"]
+    pending = assessment.respond_to_clarification("other", "X100-A1")
+    assert [option.name for option in pending] == ["X100-A1B"]
+    for choice in ("other", "detected"):
+        for model in ("X100", "x100 / a", "X 100-A1"):
+            with pytest.raises(ValueError) as error:
+                assessment.respond_to_clarification(choice, model)
+            assert str(error.value) == "Please enter a more specific model or version, or select “I don't know”."
+            assert assessment.model == "X100-A1"
+            assert assessment.variant_status == "specified"
+            assert assessment.pending_variants == pending
+    search.assert_called_once()
+    review.assert_called_once()
+    assert identify.call_count == 3
+
+
+def test_three_revalidated_documents_need_no_new_search(collection):
+    candidates, search, review, identify = collection
+    search.return_value = candidates
+    identify.side_effect = [
+        MATCH, MATCH, _match_with_variants("X100-A"), MATCH, MATCH, MATCH,
+    ]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert [option.name for option in assessment.advance()] == ["X100-A"]
+    assert assessment.respond_to_clarification("other", "X100-A") == ()
+
+    assert assessment.complete
+    assert [document.candidate for document in assessment.documents] == candidates[:3]
+    search.assert_called_once()
+    assert review.call_count == 3
+    assert identify.call_args_list[-3:] == [call("Acme", "X100-A", PAGES)] * 3
+
+
+@pytest.mark.parametrize("third_match", [MATCH, _match_with_variants("X100-A1")])
+def test_three_matches_finish_before_the_remaining_reevaluation_queue(collection, third_match):
+    candidates, search, review, identify = collection
+    search.return_value = candidates[:5]
+    absent = DocumentIdentity("not_confirmed", "Not enough evidence.", [])
+    identify.side_effect = [absent] * 4 + [
+        _match_with_variants("X100-A"), MATCH, MATCH, third_match,
+    ]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert [option.name for option in assessment.advance()] == ["X100-A"]
+    pending = assessment.respond_to_clarification("detected", "X100-A")
+    if third_match.variants:
+        assert [option.name for option in pending] == ["X100-A1"]
+        assert not assessment.complete
+        assert assessment.respond_to_clarification("unknown") == ()
+    else:
+        assert not pending
+
+    assert assessment.complete
+    assert [document.candidate for document in assessment.documents] == candidates[:3]
+    search.assert_called_once()
+    assert review.call_count == 5
+    assert identify.call_count == 8
+
+
+def test_older_cached_match_does_not_override_latest_reevaluation_eligibility(collection):
+    candidates, search, review, _ = collection
+    search.side_effect = [candidates[:3], [], [], [], []]
+    documents = DocumentCollection("Acme", "X100", run.build_document_queries, search)
+    for candidate in candidates[:3]:
+        record = documents.next_candidate()
+        assert record.candidate == candidate
+        documents.record_legal_review(record, review.return_value)
+        documents.record_identity(record, MATCH)
+
+    documents.change_model("X100-A")
+    for outcome in (
+        DocumentIdentity("mismatch", "Other model.", MATCH.evidence),
+        None,
+        DocumentIdentity("not_confirmed", "Not enough evidence.", []),
+    ):
+        record = documents.next_candidate()
+        assert record.identities["X100"] == MATCH
+        documents.record_identity(record, outcome)
+
+    documents.change_model("X100")
+    eligible = documents.next_candidate()
+    assert eligible.candidate == candidates[2]
+    assert eligible.identities["X100"] == MATCH
+    documents.record_identity(eligible, eligible.identities["X100"])
+    assert documents.next_candidate() is None
+    assert [document.candidate for document in documents.matches] == [candidates[2]]
+
+
+@pytest.fixture
+def target_specific_legal_sources(monkeypatch):
+    alternate_source = f"{PRIMARY}?region=other"
+    restricted_url = f"{DOWNLOAD_URL.rsplit('=', 1)[0]}=2"
+    allowed_notice = "Commercial downloading and AI analysis of edition 1 are permitted."
+    restricted_notice = "Commercial downloading and AI analysis of edition 2 are prohibited."
+    alternate_notice = "Commercial downloading and AI analysis of edition 1 are prohibited here."
+    manual = "Acme X100 manual. X100-A is a documented manufacturing configuration."
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((50, 50), manual)
+        pdf_bytes = pdf.tobytes()
+    trace = Mock()
+    search = Mock()
+    monkeypatch.setattr(document_search, "search_exa", search)
+
+    def send(_adapter, request, **kwargs):
+        response = requests.Response()
+        response.url = request.url
+        response.status_code = 200
+        response._content_consumed = True
+        if request.url in (PRIMARY, alternate_source):
+            trace.page(request.url)
+            notice = alternate_notice if request.url == alternate_source else f"{allowed_notice}</p><p>{restricted_notice}"
+            response.headers["Content-Type"] = "text/html"
+            response._content = (
+                f'<a href="{DOWNLOAD_URL}">X100 edition 1</a>'
+                f'<a href="{restricted_url}">X100 edition 2</a><p>{notice}</p>'
+            ).encode()
+        else:
+            assert request.url == DOWNLOAD_URL
+            trace.download(request.url)
+            response.headers["Content-Type"] = "application/pdf"
+            response._content = pdf_bytes
+        return response
+
+    def reply(value):
+        return {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(value)}]},
+        ]}
+
+    def review(payload):
+        if isinstance(payload["input"], list):
+            context = json.loads(payload["input"][0]["content"])
+            source, target = context["primary"]["url"], context["target_document"]
+            trace.web(source, target)
+            prohibition = (
+                alternate_notice if source == alternate_source else
+                restricted_notice if target == restricted_url else None
+            )
+        else:
+            pdf_data = json.loads(payload["input"])["pdf"]
+            trace.internal(pdf_data["url"])
+            assert pdf_data["pages"][0]["text"].strip() == manual
+            prohibition = None
+        operations = []
+        for operation in OPERATIONS:
+            blocked = prohibition and operation in ("DOWNLOAD", "AI_PROCESSING")
+            operations.append({
+                "operation": operation, "status": "RESTRICTED" if blocked else "ALLOWED",
+                "explanation": "Apply the notice for the requested PDF.",
+                "evidence": [{"quote": prohibition, "source_url": source}] if blocked else [],
+            })
+        return reply({"operations": operations})
+
+    def identify(payload):
+        data = json.loads(payload["input"])
+        trace.identity(data["model"])
+        quote = {"page": 1, "quote": manual}
+        return reply({
+            "status": "match", "reason": "Applicable manual.", "evidence": [quote],
+            "variants": [{"name": "X100-A", "evidence": [quote]}] if data["model"] == "X100" else [],
+        })
+
+    monkeypatch.setattr(PublicHttpsAdapter, "send", send)
+    monkeypatch.setattr(interpreter, "create_response", review)
+    monkeypatch.setattr(document_identity, "create_response", identify)
+    return trace, search, restricted_url, alternate_source
+
+
+@pytest.mark.parametrize("restricted_first", [False, True])
+def test_web_review_caches_each_pdf_separately_and_reuses_source_html(
+    target_specific_legal_sources, restricted_first,
+):
+    trace, search, restricted_url, _ = target_specific_legal_sources
+    order = [restricted_url, DOWNLOAD_URL] if restricted_first else [DOWNLOAD_URL, restricted_url]
+    search.return_value = [{"url": url} for url in [*order, PRIMARY]]
+    assessment = run.AssessmentWorkflow("Acme", "X100-A")
+
+    assert assessment.advance() == ()
+
+    assert assessment.complete
+    assert [document.candidate.document_url for document in assessment.documents] == [DOWNLOAD_URL]
+    assert trace.web.call_args_list == [call(PRIMARY, url) for url in order]
+    trace.page.assert_called_once_with(PRIMARY)
+    trace.download.assert_called_once_with(DOWNLOAD_URL)
+    trace.internal.assert_called_once_with(DOWNLOAD_URL)
+    trace.identity.assert_called_once_with("X100-A")
+
+
+def test_web_review_reuses_only_same_normalized_source_and_prepared_pdf(target_specific_legal_sources):
+    trace, _, _, alternate_source = target_specific_legal_sources
+    with run.cache_web_requests(), run._cache_web_reviews({}):
+        first = run.run_legal_review(DOCUMENT, PRIMARY)
+        repeated = run.run_legal_review(DOWNLOAD_URL, PRIMARY + "#manuals")
+        separate = run.run_legal_review(DOWNLOAD_URL, alternate_source)
+
+    assert first.decision == repeated.decision == "authorized"
+    assert repeated.web_review is first.web_review
+    assert separate.decision == "restricted"
+    assert separate.web_review is not first.web_review
+    assert trace.web.call_args_list == [call(PRIMARY, DOWNLOAD_URL), call(alternate_source, DOWNLOAD_URL)]
+    assert trace.page.call_args_list == [call(PRIMARY), call(alternate_source)]
+    assert trace.download.call_args_list == [call(DOWNLOAD_URL)] * 2
+    assert trace.internal.call_args_list == [call(DOWNLOAD_URL)] * 2
+
+
+def test_web_review_stays_document_specific_across_clarifications_and_assessments(
+    target_specific_legal_sources,
+):
+    trace, search, restricted_url, _ = target_specific_legal_sources
+    search.return_value = [{"url": url} for url in [DOWNLOAD_URL, restricted_url, PRIMARY]]
+    first = run.AssessmentWorkflow("Acme", "X100")
+    second = run.AssessmentWorkflow("Acme", "X100")
+
+    for assessment in (first, second):
+        assert [variant.name for variant in assessment.advance()] == ["X100-A"]
+    assert trace.web.call_args_list == [call(PRIMARY, DOWNLOAD_URL)] * 2
+
+    assert first.respond_to_clarification("detected", "X100-A") == ()
+    assert second.respond_to_clarification("unknown") == ()
+
+    for assessment in (first, second):
+        assert assessment.complete
+        assert [document.candidate.document_url for document in assessment.documents] == [DOWNLOAD_URL]
+    assert trace.web.call_args_list == [
+        call(PRIMARY, DOWNLOAD_URL), call(PRIMARY, DOWNLOAD_URL),
+        call(PRIMARY, restricted_url), call(PRIMARY, restricted_url),
+    ]
+    assert trace.page.call_args_list == [call(PRIMARY)] * 2
+    assert trace.download.call_args_list == [call(DOWNLOAD_URL)] * 2
+    assert trace.internal.call_args_list == [call(DOWNLOAD_URL)] * 2
+    assert trace.identity.call_args_list == [call("X100"), call("X100"), call("X100-A")]

@@ -1,0 +1,141 @@
+"""Manage document collection and reuse during an assessment."""
+
+import logging
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from backend.document_identity.identity import DocumentIdentity
+from backend.document_search.provenance import DocumentCandidate, url_deduplication_key
+from backend.integrations.public_web import UnsafeAddress, validated_https_hostname
+from backend.legal_review.interpreter import PdfReview, WebReview
+from backend.settings import MATCHED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
+
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LegalReviewResult:
+    """Keep the legal decision and the PDF only when processing is authorized."""
+
+    decision: str
+    web_review: WebReview
+    download_error: str | None = None
+    pdf_review: PdfReview | None = None
+    pdf: bytes | None = None
+
+
+@dataclass(frozen=True)
+class AuthorizedDocument:
+    """Keep an authorized, identity-matched document and its evidence."""
+
+    candidate: DocumentCandidate
+    legal_review: LegalReviewResult
+    identity: DocumentIdentity
+
+
+@dataclass
+class CandidateRecord:
+    """Keep a candidate and all recorded outcomes for that document."""
+
+    candidate: DocumentCandidate
+    legal_review: LegalReviewResult | None = None
+    identities: dict[str, DocumentIdentity | None] = field(default_factory=dict)
+    last_identity: DocumentIdentity | None = None
+
+
+class DocumentCollection:
+    """Keep a single assessment's ordered search cursor and review history."""
+
+    def __init__(
+        self,
+        manufacturer: str,
+        model: str,
+        build_queries: Callable[[str, str], tuple[str, ...]],
+        search: Callable[[str, str], list[DocumentCandidate]],
+    ):
+        self._manufacturer = manufacturer
+        self._build_queries = build_queries
+        self._search = search
+        self._reviewed: dict[str, CandidateRecord] = {}
+        self.change_model(model)
+
+    def change_model(self, model: str) -> None:
+        """Reset query budgets and queue prior eligible documents before new searches."""
+        self._model = model
+        self._matches: list[AuthorizedDocument] = []
+        self._queries = iter(enumerate(self._build_queries(self._manufacturer, model), 1))
+        self._candidates: deque[DocumentCandidate] = deque()
+        self._submitted_count = 0
+        self._query_number = 0
+        self.failed_queries = 0
+        self.successful_queries = 0
+        self._reevaluate = deque(
+            record for record in self._reviewed.values()
+            if record.legal_review is not None
+            and record.legal_review.decision == "authorized"
+            and record.last_identity is not None
+            and record.last_identity.status in ("match", "not_confirmed")
+        )
+
+    @property
+    def matches(self) -> tuple[AuthorizedDocument, ...]:
+        """Return at most the first three matching documents for the current model."""
+        return tuple(self._matches)
+
+    @property
+    def target_reached(self) -> bool:
+        """Report whether enough matching documents have been collected."""
+        return len(self._matches) >= MATCHED_DOCUMENT_TARGET
+
+    def next_candidate(self) -> CandidateRecord | None:
+        """Take a saved candidate before discovering any new ones."""
+        if self._reevaluate:
+            return self._reevaluate.popleft()
+        while True:
+            if not self._candidates or self._submitted_count == MAX_REVIEWS_PER_QUERY:
+                self._candidates.clear()
+                query = next(self._queries, None)
+                if query is None:
+                    return None
+                self._query_number, query_text = query
+                self._submitted_count = 0
+                try:
+                    self._candidates.extend(self._search(query_text, self._model))
+                except (RuntimeError, ValueError) as error:
+                    self.failed_queries += 1
+                    _LOGGER.warning("Document search query %d failed: %s", self._query_number, error)
+                else:
+                    self.successful_queries += 1
+                continue
+            candidate = self._candidates.popleft()
+            try:
+                validated_https_hostname(candidate.document_url)
+                validated_https_hostname(candidate.source_url)
+            except (UnsafeAddress, ValueError):
+                _LOGGER.info("Skipping candidate with an invalid document or source URL.")
+                continue
+            if url_deduplication_key(candidate.document_url) not in self._reviewed:
+                return CandidateRecord(candidate)
+
+    def record_legal_review(self, record: CandidateRecord, result: LegalReviewResult) -> None:
+        """Count a new legal submission and retain its result regardless of outcome."""
+        record.legal_review = result
+        self._submitted_count += 1
+        self._reviewed[url_deduplication_key(record.candidate.document_url)] = record
+
+    def record_identity(
+        self, record: CandidateRecord, identity: DocumentIdentity | None
+    ) -> AuthorizedDocument | None:
+        """Store the latest outcome and count a match for the current model."""
+        legal = record.legal_review
+        if legal is None or legal.decision != "authorized":
+            raise ValueError("Cannot record identity for an unauthorized document.")
+        record.identities[self._model] = identity
+        record.last_identity = identity
+        if identity is None or identity.status != "match":
+            return None
+        match = AuthorizedDocument(record.candidate, legal, identity)
+        self._matches.append(match)
+        return match

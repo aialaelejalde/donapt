@@ -322,14 +322,17 @@ class PublicWeb:
 
 
 @contextmanager
-def cache_web_requests():
-    """Share web responses during one equipment evaluation, then discard them."""
-    cache = {}
+def cache_web_requests(cache: dict[tuple[str, bool], PageResponse | str] | None = None):
+    """Reuse web responses when pausing and resuming document searches."""
+    owned = cache is None
+    if owned:
+        cache = {}
     token = _evaluation_cache.set(cache)
     try:
         yield
     finally:
-        cache.clear()
+        if owned:
+            cache.clear()
         _evaluation_cache.reset(token)
 
 

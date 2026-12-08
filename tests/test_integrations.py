@@ -468,6 +468,19 @@ def test_exa_reports_timeout_without_retrying_or_exposing_credentials(exa_api):
     send.assert_called_once()
 
 
+def test_exa_limits_total_read_time_without_retry(monkeypatch, exa_api):
+    send = exa_api.return_value.send
+    response = reply(200, {})
+    response.iter_content = Mock(return_value=iter([b'{"results":', b'[]}']))
+    send.return_value = response
+    monkeypatch.setattr(exa, "monotonic", Mock(side_effect=[0, exa.WEB_REQUEST_TIMEOUT - 1, exa.WEB_REQUEST_TIMEOUT]))
+
+    with pytest.raises(RuntimeError, match="Exa response timed out"):
+        exa.search_exa("query")
+
+    send.assert_called_once()
+
+
 def test_exa_requires_a_key_before_sending(monkeypatch, exa_api):
     monkeypatch.delenv("EXA_API_KEY")
 

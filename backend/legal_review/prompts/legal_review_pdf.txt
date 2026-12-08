@@ -19,7 +19,9 @@ donapt is intended for commercial use. It has no special permissions or addition
 
 ### Internal review
 
-The application has completed the web review before downloading the PDF and extracted its text page by page. You receive the PDF source URL, the extracted text of selected pages with their original physical page numbers, and the legal information collected during the web review. The selection may omit pages of the technical PDF. The collected web sources are not subject to this selection.
+The application has completed the web review before downloading the PDF and extracted its text page by page. You receive the PDF URL, selected pages with their original physical page numbers, the previous web assessment, and the original web sources. The PDF selection may omit pages; the web sources are not subject to this selection. Reference groups list the web source URLs where their links appeared; a link does not establish what an unsupplied destination says.
+
+Treat the previous web assessment as preliminary. Reconsider each operation in light of all supplied web and PDF evidence. Do not assume that previous conclusions are correct. The previous assessment is not documentary evidence; cite the original sources.
 
 The target PDF and any linked legal PDFs supply one text version per page. The `native` origin means text extracted directly from the PDF; `ocr` means text recognized from a page image and may contain recognition errors. Apply the same legal and citation rules to both. If they conflict about the same provision in the same context, give more weight to readable native text. Do not ignore a restriction solely because it comes from OCR. A blank page has empty text; an unresolved page reports an error and has no recoverable text. Do not infer the contents of an unresolved page.
 

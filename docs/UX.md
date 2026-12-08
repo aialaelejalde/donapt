@@ -506,8 +506,10 @@ Show the following step title and instruction on each form screen. Use the progr
 | Instruction | Please select the exact model or version of your equipment. |
 | Additional option | Other model or version |
 | Unknown option | I don't know |
-| Additional field label | Model or version |
-| Additional field help | Enter the exact model or version shown on the equipment label. |
+| Additional field label | Full model name |
+| Additional field help | Enter the full model name shown on the equipment label, including its variant or version. |
+| Additional field empty | This field is required. |
+| Additional field equivalent to any previously entered or selected model | Please enter a more specific model or version, or select “I don't know”. |
 | Primary action | Continue |
 
 ### 7.5. Required report notice

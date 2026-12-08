@@ -6,6 +6,7 @@ document searches.
 import json
 import os
 from contextlib import closing
+from time import monotonic
 
 import requests
 
@@ -56,10 +57,15 @@ def search_exa(query: str) -> list[dict]:
 
 
 def _read_response(response: requests.Response) -> object:
-    """Read the response up to the configured byte limit before parsing JSON."""
+    """Read and parse the Exa response within the configured size and time limits."""
+    deadline = monotonic() + WEB_REQUEST_TIMEOUT
     body = bytearray()
     for chunk in response.iter_content(chunk_size=16_384):
+        if monotonic() >= deadline:
+            raise RuntimeError("Exa response timed out.")
         if len(body) + len(chunk) > EXA_MAX_RESPONSE_BYTES:
             raise RuntimeError("Exa response is too large.")
         body.extend(chunk)
+    if monotonic() >= deadline:
+        raise RuntimeError("Exa response timed out.")
     return json.loads(body)

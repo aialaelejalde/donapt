@@ -4,6 +4,7 @@ that they correspond to the requested equipment.
 """
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,11 @@ _PROMPT = Path(__file__).with_name("prompts") / "document_identity.txt"
 _STATUSES = ("match", "mismatch", "not_confirmed")
 _MODEL_SEPARATORS = r"[\s/\-\u2010-\u2015]"
 _STRING = {"type": "string"}
+_LOGGER = logging.getLogger(__name__)
+_CITATIONS = {"type": "array", "items": strict_object({
+    "page": {"type": "integer"},
+    "quote": _STRING,
+})}
 _FORMAT = {
     "type": "json_schema",
     "name": "document_identity",
@@ -31,12 +37,21 @@ _FORMAT = {
     "schema": strict_object({
         "status": {"type": "string", "enum": list(_STATUSES)},
         "reason": _STRING,
-        "evidence": {"type": "array", "items": strict_object({
-            "page": {"type": "integer"},
-            "quote": _STRING,
+        "evidence": _CITATIONS,
+        "variants": {"type": "array", "items": strict_object({
+            "name": _STRING,
+            "evidence": _CITATIONS,
         })},
     }),
 }
+
+
+@dataclass(frozen=True)
+class DocumentVariant:
+    """Keep a model refinement and its independently validated citations."""
+
+    name: str
+    evidence: list[dict]
 
 
 @dataclass(frozen=True)
@@ -46,6 +61,7 @@ class DocumentIdentity:
     status: Literal["match", "mismatch", "not_confirmed"]
     reason: str
     evidence: list[dict]
+    variants: tuple[DocumentVariant, ...] = ()
 
 
 def identify_document(manufacturer: str, model: str, pages: list[dict]) -> DocumentIdentity:
@@ -70,6 +86,11 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
     if any(item["type"] == "function_call" for item in output):
         raise ValueError("Document identification does not allow tool calls.")
     return _validate_identity(read_output_json(output), selected)
+
+
+def model_comparison_key(model: str) -> str:
+    """Compare model spellings without modifying the original name."""
+    return re.sub(_MODEL_SEPARATORS, "", model).casefold()
 
 
 def select_identity_content(
@@ -160,16 +181,39 @@ def _sample_fragments(fragments: list[dict], remaining: int) -> list[dict]:
 
 def _validate_identity(assessment: object, selected: list[dict]) -> DocumentIdentity:
     """Validate shape and literal citations in individual transmitted fragments."""
-    if not isinstance(assessment, dict) or assessment.keys() != {"status", "reason", "evidence"}:
+    if not isinstance(assessment, dict) or assessment.keys() != {"status", "reason", "evidence", "variants"}:
         raise ValueError("Invalid document identity fields.")
     status, reason, evidence = assessment["status"], assessment["reason"], assessment["evidence"]
     if status not in _STATUSES or not isinstance(reason, str) or not reason.strip():
         raise ValueError("Invalid document identity status or reason.")
     if not isinstance(evidence, list) or (status != "not_confirmed" and not evidence):
         raise ValueError("Invalid or missing document identity evidence.")
+    if not isinstance(assessment["variants"], list):
+        raise ValueError("Invalid document identity variants list.")
     sent = {}
     for record in selected:
         sent.setdefault(record["page"], []).append(" ".join(record["text"].split()))
+    _validate_citations(evidence, sent)
+    variants = []
+    for index, variant in enumerate(assessment["variants"], 1):
+        try:
+            if not isinstance(variant, dict) or variant.keys() != {"name", "evidence"}:
+                raise ValueError("Invalid variant fields.")
+            name, citations = variant["name"], variant["evidence"]
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("A variant requires a nonblank name.")
+            if not isinstance(citations, list) or not citations:
+                raise ValueError("A variant requires documentary evidence.")
+            _validate_citations(citations, sent)
+        except ValueError as error:
+            _LOGGER.warning("Discarded document variant %d: %s", index, error)
+        else:
+            variants.append(DocumentVariant(name, citations))
+    return DocumentIdentity(status, reason, evidence, tuple(variants))
+
+
+def _validate_citations(evidence: list, sent: dict[int, list[str]]) -> None:
+    """Verify that each quotation appears entirely within one fragment of its cited page."""
     for citation in evidence:
         if not isinstance(citation, dict) or citation.keys() != {"page", "quote"}:
             raise ValueError("Invalid document identity citation fields.")
@@ -179,4 +223,3 @@ def _validate_identity(assessment: object, selected: list[dict]) -> DocumentIden
         normalized = " ".join(quote.split())
         if not normalized or not any(normalized in fragment for fragment in sent.get(page, ())):
             raise ValueError("Document identity evidence does not match the cited content.")
-    return DocumentIdentity(status, reason, evidence)

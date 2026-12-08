@@ -13,6 +13,7 @@ def pages(texts):
 
 
 def response(assessment):
+    assessment = {"variants": [], **assessment}
     return {"status": "completed", "output": [
         {"type": "reasoning"},
         {"type": "message", "content": [{"type": "output_text", "text": json.dumps(assessment)}]},
@@ -91,6 +92,7 @@ def test_identity_request_and_response_validation(monkeypatch):
     assert payload["truncation"] == "disabled"
     assert "tools" not in payload
     assert payload["text"]["format"]["strict"] is True
+    assert "variants" in payload["text"]["format"]["schema"]["required"]
 
 
 @pytest.mark.parametrize("status", ["mismatch", "not_confirmed"])
@@ -107,6 +109,7 @@ def test_valid_nonmatching_statuses(monkeypatch, status):
     {"evidence": [{"page": True, "quote": "Cover"}]},
     {"evidence": [{"page": 2, "quote": "Cover"}]},
     {"evidence": [{"page": 1, "quote": "cover"}]},
+    {"variants": None},
 ])
 def test_invalid_response_schema_or_evidence_is_an_error(monkeypatch, change):
     review = {"status": "match", "reason": "Model covered.",
@@ -156,3 +159,41 @@ def test_mandatory_pages_are_not_truncated_even_when_provider_rejects_context(mo
 
     create.assert_called_once()
     assert json.loads(create.call_args.args[0]["input"])["pages"] == [records[0], records[-1]]
+
+
+def test_variant_evidence_is_validated_independently(monkeypatch, caplog):
+    records = pages(["Acme X100\nManual", "X100-A: configuration A", "X100-B: configuration B"])
+    citation = {"page": 1, "quote": "Acme X100 Manual"}
+    first = {"page": 2, "quote": "X100-A: configuration A"}
+    second = {"page": 3, "quote": "X100-B: configuration B"}
+    assessment = {"status": "match", "reason": "Shared manual.", "evidence": [citation],
+                  "variants": [
+                      {"name": "X100-A", "evidence": [first]},
+                      {"name": " ", "evidence": [first]},
+                      {"name": "X100-Z", "evidence": []},
+                      {"name": "X100-C", "evidence": [first, {"page": 3, "quote": "configuration C"}]},
+                      {"name": "X100-D", "evidence": [{"page": 4, "quote": "X100-D"}]},
+                      {"name": "X100-B", "evidence": [second]},
+                  ]}
+    create = Mock(return_value=response(assessment))
+    monkeypatch.setattr(identity, "create_response", create)
+
+    result = identity.identify_document("Acme", "X100", records)
+
+    assert result.status == "match"
+    assert result.evidence == [citation]
+    assert result.variants == (
+        identity.DocumentVariant("X100-A", [first]), identity.DocumentVariant("X100-B", [second]),
+    )
+    assert caplog.text.count("Discarded document variant") == 4
+    create.assert_called_once()
+
+
+def test_valid_variant_cannot_rescue_invalid_identity(monkeypatch):
+    citation = {"page": 1, "quote": "X100-A"}
+    assessment = {"status": "match", "reason": "Applicable.", "evidence": [],
+                  "variants": [{"name": "X100-A", "evidence": [citation]}]}
+    monkeypatch.setattr(identity, "create_response", Mock(return_value=response(assessment)))
+
+    with pytest.raises(ValueError, match="identity evidence"):
+        identity.identify_document("Acme", "X100", pages(["X100-A"]))
