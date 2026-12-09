@@ -1,4 +1,3 @@
-"""
-Processes authorized technical documents and retrieves relevant
-information using RAG (BM25 and semantic search).
+"""Select and prepare relevant documentary evidence for technical extraction
+using lexical and semantic retrieval, table reconstruction, and token budgeting.
 """
