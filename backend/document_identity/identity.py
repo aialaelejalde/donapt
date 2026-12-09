@@ -6,16 +6,20 @@ that they correspond to the requested equipment.
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 
-from backend.integrations.openai import completed_output, create_response, read_output_json, strict_object
+from backend.integrations.openai import (
+    completed_output, count_input_tokens, create_response, read_output_json, strict_object,
+)
 from backend.settings import (
     DOCUMENT_IDENTITY_EDGE_PAGES,
-    DOCUMENT_IDENTITY_MAX_CHARS,
+    DOCUMENT_IDENTITY_INPUT_TOKENS,
+    DOCUMENT_IDENTITY_OUTPUT_TOKENS,
     DOCUMENT_IDENTITY_RADIUS,
-    LEGAL_MAX_OUTPUT_TOKENS,
     LEGAL_MODEL,
     LEGAL_REASONING_EFFORT,
 )
@@ -66,26 +70,62 @@ class DocumentIdentity:
 
 def identify_document(manufacturer: str, model: str, pages: list[dict]) -> DocumentIdentity:
     """Interpret a single authorized PDF, raising on technical or validation errors."""
-    selected = select_identity_content(pages, model)
-    if not any(record["text"].strip() for record in selected):
+    if not any((record["text"] or "").strip() for record in pages):
         raise ValueError("No readable document identity content.")
-    response = create_response({
+
+    instructions = _PROMPT.read_text(encoding="utf-8")
+    verified = None
+    rejected: set[tuple[tuple[int, str], ...]] = set()
+
+    def fits(selected: list[dict]) -> bool:
+        nonlocal verified
+        key = tuple((record["page"], record["text"]) for record in selected)
+        if key in rejected:
+            return False
+        payload = build_identity_request(manufacturer, model, selected, instructions=instructions)
+        tokens = count_input_tokens(payload)
+        if type(tokens) is not int or tokens < 0:
+            raise RuntimeError("The document identity token count could not be verified.")
+        if tokens > DOCUMENT_IDENTITY_INPUT_TOKENS:
+            rejected.add(key)
+            return False
+        verified = payload
+        return True
+
+    selected = select_identity_content(pages, model, fits=fits)
+    if verified is None or not any(record["text"].strip() for record in selected):
+        raise ValueError("No readable, budget-verified document identity content.")
+    started = monotonic()
+    response = create_response(verified)
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        usage = {key: usage[key] for key in ("input_tokens", "output_tokens") if type(usage.get(key)) is int}
+    else:
+        usage = {}
+    _LOGGER.info("Document identity generation took %.3f s; reported usage: %s", monotonic() - started, usage)
+    output = completed_output(response)
+    if any(item["type"] == "function_call" for item in output):
+        raise ValueError("Document identification does not allow tool calls.")
+    return _validate_identity(read_output_json(output), selected)
+
+
+def build_identity_request(
+    manufacturer: str, model: str, selected: list[dict], *, instructions: str | None = None,
+) -> dict:
+    """Build the complete request for already selected identity evidence."""
+    return {
         "model": LEGAL_MODEL,
         "reasoning": {"effort": LEGAL_REASONING_EFFORT},
-        "instructions": _PROMPT.read_text(encoding="utf-8"),
+        "instructions": instructions if instructions is not None else _PROMPT.read_text(encoding="utf-8"),
         "input": json.dumps({
             "manufacturer": manufacturer,
             "model": model,
             "pages": selected,
         }, ensure_ascii=False),
-        "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
+        "max_output_tokens": DOCUMENT_IDENTITY_OUTPUT_TOKENS,
         "truncation": "disabled",
         "text": {"format": _FORMAT},
-    })
-    output = completed_output(response)
-    if any(item["type"] == "function_call" for item in output):
-        raise ValueError("Document identification does not allow tool calls.")
-    return _validate_identity(read_output_json(output), selected)
+    }
 
 
 def model_comparison_key(model: str) -> str:
@@ -94,20 +134,25 @@ def model_comparison_key(model: str) -> str:
 
 
 def select_identity_content(
-    pages: list[dict], model: str, *, max_chars: int = DOCUMENT_IDENTITY_MAX_CHARS
+    pages: list[dict], model: str, *, fits: Callable[[list[dict]], bool],
 ) -> list[dict]:
     """Keep complete edge pages and fit model-related evidence in the remaining budget."""
     if not pages:
         return []
-    records = [{"page": page["page"], "text": page["text"]} for page in pages]
+    records = [{"page": page["page"], "text": page["text"] or ""} for page in pages]
     indices = range(len(records))
+    previous_edges = []
     for edge_count in range(DOCUMENT_IDENTITY_EDGE_PAGES, 0, -1):
         edges = sorted(set(indices[:edge_count]) | set(indices[-edge_count:]))
-        remaining = max_chars - sum(len(records[index]["text"]) for index in edges)
-        if remaining >= 0:
+        if edges == previous_edges:
+            continue
+        previous_edges = edges
+        edge_records = [records[index] for index in edges]
+        if fits(edge_records):
             break
-    edge_records = [records[index] for index in edges]
-    if remaining <= 0 or len(edges) == len(records):
+    else:
+        raise RuntimeError("Mandatory document identity pages exceed the input token budget.")
+    if len(edges) == len(records):
         return edge_records
 
     model_pattern = _model_pattern(model)
@@ -123,16 +168,27 @@ def select_identity_content(
         for index in matches
         for neighbor in range(max(0, index - 1), min(len(records), index + 2))
     } - set(edges))
-    if sum(len(records[index]["text"]) for index in intermediate) <= remaining:
-        extra = [records[index] for index in intermediate]
-    else:
-        fragments = [
-            {"page": records[index]["page"], "text": fragment}
-            for index in intermediate if index in matches
-            for fragment in _match_fragments(records[index]["text"], matches[index])
-        ]
-        extra = _sample_fragments(fragments, remaining)
-    return sorted([*edge_records, *extra], key=lambda record: record["page"])
+    if not intermediate:
+        return edge_records
+
+    def combined(extra: list[dict]) -> list[dict]:
+        return sorted([*edge_records, *extra], key=lambda record: record["page"])
+
+    full = combined([records[index] for index in intermediate])
+    if fits(full):
+        return full
+    fragments = [
+        {"page": records[index]["page"], "text": fragment}
+        for index in intermediate if index in matches
+        for fragment in _match_fragments(records[index]["text"], matches[index])
+    ]
+    size = len(fragments)
+    while size:
+        candidate = combined(_sample_fragments(fragments, size))
+        if candidate != full and fits(candidate):
+            return candidate
+        size //= 2
+    return edge_records
 
 
 def _model_pattern(model: str) -> re.Pattern | None:
@@ -157,26 +213,11 @@ def _match_fragments(text: str, matches: list[re.Match]) -> list[str]:
     return list(dict.fromkeys(text[start:end] for start, end in spans))
 
 
-def _sample_fragments(fragments: list[dict], remaining: int) -> list[dict]:
-    """Sample evenly spaced positions without cutting fragments to fit."""
-    if sum(len(fragment["text"]) for fragment in fragments) <= remaining:
-        return fragments
-    eligible = [fragment for fragment in fragments if len(fragment["text"]) <= remaining]
-    if not eligible:
-        return []
-    eligible_size = sum(len(fragment["text"]) for fragment in eligible)
-    if eligible_size <= remaining:
-        return eligible
-    count = max(1, remaining * len(eligible) // eligible_size)
-    while count > 1:
-        sample = [
-            eligible[index * (len(eligible) - 1) // (count - 1)]
-            for index in range(count)
-        ]
-        if sum(len(fragment["text"]) for fragment in sample) <= remaining:
-            return sample
-        count //= 2
-    return [eligible[len(eligible) // 2]]
+def _sample_fragments(fragments: list[dict], size: int) -> list[dict]:
+    """Select evenly spaced fragments, including both ends when possible."""
+    if size == 1:
+        return [fragments[len(fragments) // 2]]
+    return [fragments[index * (len(fragments) - 1) // (size - 1)] for index in range(size)]
 
 
 def _validate_identity(assessment: object, selected: list[dict]) -> DocumentIdentity:

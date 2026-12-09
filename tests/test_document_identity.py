@@ -8,6 +8,13 @@ import pytest
 from backend.document_identity import identity
 
 
+@pytest.fixture(autouse=True)
+def counted(monkeypatch):
+    counter = Mock(return_value=100)
+    monkeypatch.setattr(identity, "count_input_tokens", counter)
+    return counter
+
+
 def pages(texts):
     return [{"page": number, "text": text} for number, text in enumerate(texts, 1)]
 
@@ -30,20 +37,22 @@ def test_model_matching_selects_original_page_and_neighbors(text, matches):
     records[8]["text"] = text
     expected = records[:5] + (records[7:10] if matches else []) + records[-5:]
 
-    assert identity.select_identity_content(records, "525 / Ks") == expected
+    assert identity.select_identity_content(records, "525 / Ks", fits=lambda _: True) == expected
 
 
 def test_short_document_is_not_duplicated():
     records = pages(["First", "", "Last"])
 
-    assert identity.select_identity_content(records, "525KS") == records
+    assert identity.select_identity_content(records, "525KS", fits=lambda _: True) == records
 
 
-@pytest.mark.parametrize(("budget", "edge_count"), [(100, 5), (90, 4), (70, 3), (49, 2), (25, 1), (19, 1)])
+@pytest.mark.parametrize(("budget", "edge_count"), [(100, 5), (90, 4), (70, 3), (49, 2), (25, 1)])
 def test_edges_shrink_symmetrically_without_truncation(budget, edge_count):
     records = pages(["x" * 10] * 16)
 
-    assert identity.select_identity_content(records, "525KS", max_chars=budget) == (
+    assert identity.select_identity_content(
+        records, "525KS", fits=lambda block: sum(len(record["text"]) for record in block) <= budget,
+    ) == (
         records[:edge_count] + records[-edge_count:]
     )
 
@@ -53,7 +62,9 @@ def test_contiguous_pages_become_merged_original_text_windows_if_full_pages_do_n
     prefix = "A" * 1_000 + " "
     match = "525/KS" + " " * 20 + "525ks"
     records[8]["text"] = prefix + match + " " + "B" * 1_000
-    contents = identity.select_identity_content(records, "525KS", max_chars=600)
+    contents = identity.select_identity_content(
+        records, "525KS", fits=lambda block: sum(len(record["text"]) for record in block) <= 600,
+    )
     fragment = records[8]["text"][len(prefix)-250:len(prefix)+len(match)+250]
 
     assert contents == records[:5] + [{"page": 9, "text": fragment}] + records[-5:]
@@ -65,13 +76,15 @@ def test_sampling_is_distributed_and_deduplicates_identical_windows_within_page(
         context = str(index) * 249 + " 525KS " + str(index) * 249
         records[index]["text"] = context + " " * 600 + context
 
-    selected = identity.select_identity_content(records, "525KS", max_chars=1_525)
+    selected = identity.select_identity_content(
+        records, "525KS", fits=lambda block: sum(len(record["text"]) for record in block) <= 1_525,
+    )
 
     assert [record["page"] for record in selected[5:-5]] == [6, 9, 12]
     assert sum(len(record["text"]) for record in selected) == 1_525
 
 
-def test_identity_request_and_response_validation(monkeypatch):
+def test_identity_request_and_response_validation(monkeypatch, counted):
     review = {"status": "match", "reason": "Specific manual.", "evidence": [
         {"page": 2, "quote": "525KS service specifications"},
     ]}
@@ -84,6 +97,8 @@ def test_identity_request_and_response_validation(monkeypatch):
     assert result == identity.DocumentIdentity(**review)
     create.assert_called_once()
     payload = create.call_args.args[0]
+    counted.assert_called_once_with(payload)
+    assert payload["max_output_tokens"] == 8_000
     assert json.loads(payload["input"]) == {
         "manufacturer": " ACME ", "model": "525 / KS", "pages": records,
     }
@@ -123,7 +138,9 @@ def test_invalid_response_schema_or_evidence_is_an_error(monkeypatch, change):
 @pytest.mark.parametrize(("page", "quote"), [(8, "Hidden"), (9, "unsent"), (9, "end start")])
 def test_citation_cannot_use_unsent_pages_or_join_separate_fragments(monkeypatch, page, quote):
     selected = [{"page": 9, "text": "first end"}, {"page": 9, "text": "start last"}]
-    monkeypatch.setattr(identity, "select_identity_content", Mock(return_value=selected))
+    monkeypatch.setattr(identity, "select_identity_content", lambda pages, model, *, fits: (
+        selected if fits(selected) else []
+    ))
     reply = {"status": "match", "reason": "Model covered.",
              "evidence": [{"page": page, "quote": quote}]}
     monkeypatch.setattr(identity, "create_response", Mock(return_value=response(reply)))
@@ -149,16 +166,45 @@ def test_bad_provider_reply_fails_without_retry(monkeypatch, reply):
     create.assert_called_once()
 
 
-def test_mandatory_pages_are_not_truncated_even_when_provider_rejects_context(monkeypatch):
-    records = pages(["A" * 32_000, "X100 Middle", "B" * 32_000])
-    create = Mock(side_effect=RuntimeError("OpenAI API returned HTTP 400."))
+def test_identity_uses_tokens(monkeypatch, counted):
+    records = pages(["A" * 40_000, "X100 Middle", "B" * 40_000])
+    counted.return_value = 24_000
+    create = Mock(return_value=response({"status": "not_confirmed", "reason": "Unclear.", "evidence": []}))
     monkeypatch.setattr(identity, "create_response", create)
 
-    with pytest.raises(RuntimeError, match="HTTP 400"):
-        identity.identify_document("Acme", "X100", records)
+    assert identity.identify_document("Acme", "X100", records).status == "not_confirmed"
+    counted.assert_called_once_with(create.call_args.args[0])
+    assert json.loads(create.call_args.args[0]["input"])["pages"] == records
 
-    create.assert_called_once()
-    assert json.loads(create.call_args.args[0]["input"])["pages"] == [records[0], records[-1]]
+
+def test_identity_verifies_adjusted_whole_request_and_preserves_complete_edges(monkeypatch, counted):
+    records = pages(["Acme X100", "Middle", "End"])
+    counted.side_effect = [24_001, 24_000]
+    create = Mock(return_value=response({"status": "not_confirmed", "reason": "Unclear.", "evidence": []}))
+    monkeypatch.setattr(identity, "create_response", create)
+
+    identity.identify_document("Acme", "X100", records)
+
+    first, final = [call.args[0] for call in counted.call_args_list]
+    assert json.loads(first["input"])["pages"] == records
+    assert json.loads(final["input"])["pages"] == [records[0], records[-1]]
+    create.assert_called_once_with(final)
+
+
+@pytest.mark.parametrize("tokens", [24_001, None, True, RuntimeError("Counter unavailable.")])
+def test_identity_does_not_generate_without_verified_budget(monkeypatch, counted, tokens):
+    if isinstance(tokens, Exception):
+        counted.side_effect = tokens
+    else:
+        counted.return_value = tokens
+    create = Mock()
+    monkeypatch.setattr(identity, "create_response", create)
+
+    with pytest.raises(RuntimeError):
+        identity.identify_document("Acme", "X100", pages(["Manual"]))
+
+    counted.assert_called_once()
+    create.assert_not_called()
 
 
 def test_variant_evidence_is_validated_independently(monkeypatch, caplog):

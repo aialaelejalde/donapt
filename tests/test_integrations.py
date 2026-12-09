@@ -1,8 +1,12 @@
 """Tests communication with external APIs and web services."""
 
 import json
+import multiprocessing
+import os
 import subprocess
 from contextlib import contextmanager
+from pathlib import Path
+from time import monotonic, sleep
 from unittest.mock import Mock
 
 import pytest
@@ -325,6 +329,75 @@ def test_openai_request_uses_fixed_url_and_secure_options(api):
     assert api.send.call_args.kwargs["stream"] is True
     assert api.send.call_args.kwargs["verify"] is True
     assert api.send.call_args.kwargs["proxies"] == {}
+    assert api.send.call_args.kwargs["timeout"] == (10, 120)
+
+
+@pytest.fixture
+def count_transport(monkeypatch, api):
+    timed = Mock(side_effect=lambda operation, timeout, *args: operation(*args))
+    monkeypatch.setattr(openai, "run_timed", timed)
+    return timed, api
+
+
+def test_openai_counts_only_input_fields_without_changing_content_or_schema(count_transport):
+    timed, api = count_transport
+    inputs = {
+        "model": "gpt-6-luna", "instructions": "Read the authorized manual.",
+        "input": '{"pages": [{"page": 1, "text": "Manual"}]}',
+        "reasoning": {"effort": "medium"}, "truncation": "disabled",
+        "text": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+    }
+    api.send.return_value = reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":43}')
+
+    assert openai.count_input_tokens({**inputs, "max_output_tokens": 8_000, "store": False, "stream": False}) == 43
+
+    timed.assert_called_once_with(openai._post, 15, openai.OPENAI_TOKEN_COUNT_URL, inputs, 15)
+    api.send.assert_called_once()
+    request = api.send.call_args.args[0]
+    assert (request.method, request.url) == ("POST", "https://api.openai.com/v1/responses/input_tokens")
+    assert json.loads(request.body) == inputs
+    assert api.send.call_args.kwargs["timeout"] == (10, 15)
+    api.close.assert_called_once()
+    assert openai.create_response({}, 180) == {"input_tokens": 43}
+    assert api.send.call_args.kwargs["timeout"] == (10, 180)
+
+
+@pytest.mark.parametrize("body", [{}, {"input_tokens": True}, {"input_tokens": -1}, {"input_tokens": "43"}])
+def test_openai_rejects_unverified_counts_without_retry(count_transport, body):
+    timed, api = count_transport
+    api.send.return_value = reply(200, {"Content-Type": "application/json"}, json.dumps(body).encode())
+    with pytest.raises(RuntimeError, match="invalid input token count"):
+        openai.count_input_tokens({})
+    timed.assert_called_once()
+    api.send.assert_called_once()
+
+
+def test_openai_does_not_retry_count_on_connection_failure(count_transport):
+    timed, api = count_transport
+    api.send.side_effect = requests.ConnectionError("hidden")
+    with pytest.raises(RuntimeError, match="OpenAI request failed"):
+        openai.count_input_tokens({"input": "Authorized text."})
+    timed.assert_called_once()
+    api.send.assert_called_once()
+    api.close.assert_called_once()
+
+
+def _blocked_token_count(url, payload, timeout):
+    Path(payload["input"]).write_text(str(os.getpid()), encoding="ascii")
+    sleep(120)
+
+
+def test_openai_count_deadline_terminates_local_worker(tmp_path, monkeypatch):
+    pid_file = tmp_path / "count_pid"
+    monkeypatch.setattr(openai, "_post", _blocked_token_count)
+    monkeypatch.setattr(openai, "OPENAI_TOKEN_COUNT_TIMEOUT", 3)
+    started = monotonic()
+
+    with pytest.raises(RuntimeError, match="input token count timed out"):
+        openai.count_input_tokens({"input": str(pid_file)})
+
+    assert monotonic() - started < 6
+    assert int(pid_file.read_text(encoding="ascii")) not in {child.pid for child in multiprocessing.active_children()}
 
 
 def test_openai_missing_key(monkeypatch, api):

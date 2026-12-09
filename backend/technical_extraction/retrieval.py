@@ -1,3 +1,387 @@
 """Select and prepare relevant documentary evidence for technical extraction
 using lexical and semantic retrieval, table reconstruction, and token budgeting.
 """
+
+
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from math import isfinite
+import re
+
+import pymupdf
+
+from backend.document_search.collection import AuthorizedDocument
+from backend.integrations.temporary_process import WorkerError, run_timed as _run_timed
+from backend.settings import (
+    TECHNICAL_BM25_TIMEOUT, TECHNICAL_INPUT_TOKENS, TECHNICAL_SEMANTIC_TIMEOUT,
+)
+from backend.technical_extraction.catalogue import RETRIEVAL_QUERIES
+from backend.technical_extraction.validation import DocumentarySource
+
+
+MINILM_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+_CHUNK_TOKENS = 192
+_CHUNK_OVERLAP = 48
+_RANK_DEPTH = 50
+_RRF_K = 60
+_PAGES_PER_TOPIC = 2
+_WORD = re.compile(r"[^\W_]+", re.UNICODE)
+
+_PageKey = tuple[str, int]
+_Rankings = dict[str, tuple[tuple[int, ...], ...]]
+
+
+@dataclass(frozen=True)
+class _Page:
+    number: int
+    text: str
+    tables: tuple[tuple[tuple[str | None, ...], ...], ...] = ()
+
+
+@dataclass(frozen=True)
+class _Document:
+    identifier: str
+    pages: tuple[_Page, ...]
+
+
+@dataclass(frozen=True)
+class PreparedRetrieval:
+    """Budget-verified pages and the separate original-text evidence boundary."""
+
+    documents: tuple[_Document, ...]
+    evidence: dict[str, DocumentarySource]
+    input_tokens: int | None
+    diagnostics: tuple[str, ...] = ()
+
+    def payload(self) -> list[dict]:
+        """Build the document portion of the request used for token counting."""
+        return _payload(self.documents)
+
+
+class RetrievalError(RuntimeError):
+    """Raised when the retrieval process fails or exceeds the token budget."""
+
+
+def prepare_retrieval(
+    documents: Sequence[AuthorizedDocument],
+    model: str,
+    *,
+    count_tokens: Callable[[list[dict]], int],
+    max_tokens: int = TECHNICAL_INPUT_TOKENS,
+) -> PreparedRetrieval:
+    """Prepare authorized document content within the input token budget."""
+    if not documents:
+        return PreparedRetrieval((), {}, None)
+    if max_tokens <= 0:
+        raise ValueError("The token budget must be positive")
+
+    diagnostics: list[str] = []
+    original = _original_documents(documents)
+    full = _with_tables(original, documents, diagnostics)
+    tokens = _count(full, count_tokens)
+    if tokens <= max_tokens:
+        return _prepared(original, full, tokens, diagnostics)
+
+    queries = tuple(query.for_model(model) for query in RETRIEVAL_QUERIES)
+    lexical = _run_retriever(_bm25, original, tuple(query[0] for query in queries),
+                             TECHNICAL_BM25_TIMEOUT, "BM25", diagnostics)
+    semantic = _run_retriever(_semantic, original, tuple(query[1] for query in queries),
+                              TECHNICAL_SEMANTIC_TIMEOUT, "Semantic retrieval", diagnostics)
+
+    missing = {doc.identifier for doc in original if doc.identifier not in lexical and doc.identifier not in semantic}
+    if missing == {doc.identifier for doc in original}:
+        raise RetrievalError("Both retrieval methods failed and the full collection exceeds the budget")
+
+    # A document without either ranking is retained in full or fails explicitly.
+    for identifier in sorted(missing):
+        diagnostics.append(f"Both retrieval methods failed for {identifier}; keeping its full context")
+    mandatory = tuple(
+        (doc.identifier, page.number)
+        for doc in full for page in doc.pages if page.number == 1 or doc.identifier in missing
+    )
+    mandatory_set = set(mandatory)
+    ranked = _select_pages(original, lexical, semantic)
+    optional = tuple(key for key in ranked if key not in mandatory_set)
+    chosen, tokens = _fit_pages(full, mandatory, optional, count_tokens, max_tokens, tokens)
+    return _prepared(original, chosen, tokens, diagnostics)
+
+
+def _original_documents(documents: Sequence[AuthorizedDocument]) -> tuple[_Document, ...]:
+    original = []
+    for index, document in enumerate(documents, 1):
+        reviewed = document.legal_review
+        if (
+            reviewed.decision != "authorized" or document.identity.status != "match"
+            or not reviewed.pdf or reviewed.pdf_review is None or not reviewed.pdf_review.pages
+        ):
+            raise RetrievalError("Expected authorized, identity-matched PDFs with extracted pages")
+        pages = tuple(sorted(
+            (_Page(record["page"], record["text"] or "") for record in reviewed.pdf_review.pages),
+            key=lambda page: page.number,
+        ))
+        if [page.number for page in pages] != list(range(1, len(pages) + 1)):
+            raise RetrievalError("Expected one text record per physical PDF page")
+        original.append(_Document(f"doc_{index}", pages))
+    return tuple(original)
+
+
+def _with_tables(
+    original: tuple[_Document, ...], documents: Sequence[AuthorizedDocument], diagnostics: list[str],
+) -> tuple[_Document, ...]:
+    enriched = []
+    for doc, authorized in zip(original, documents, strict=True):
+        pages = list(doc.pages)
+        try:
+            with pymupdf.open(stream=authorized.legal_review.pdf, filetype="pdf") as pdf:
+                if pdf.page_count != len(pages):
+                    raise RetrievalError(f"PDF page records do not match {doc.identifier}")
+                for index, page in enumerate(doc.pages):
+                    try:
+                        tables = tuple(
+                            tuple(tuple(row) for row in table.extract())
+                            for table in pdf[index].find_tables().tables
+                        )
+                    except (RuntimeError, ValueError):
+                        diagnostics.append(f"Native table reconstruction failed: {doc.identifier}, page {page.number}")
+                    else:
+                        pages[index] = _Page(page.number, page.text, tables)
+        except (RuntimeError, ValueError) as error:
+            if isinstance(error, RetrievalError):
+                raise
+            raise RetrievalError(f"Could not open authorized PDF {doc.identifier}") from error
+        enriched.append(_Document(doc.identifier, tuple(pages)))
+    return tuple(enriched)
+
+
+def _payload(documents: tuple[_Document, ...]) -> list[dict]:
+    return [
+        {"document_id": doc.identifier, "pages": [
+            {"page": page.number, "text": page.text, **({"tables": page.tables} if page.tables else {})}
+            for page in doc.pages
+        ]}
+        for doc in documents
+    ]
+
+
+def _prepared(
+    original: tuple[_Document, ...], selected: tuple[_Document, ...],
+    tokens: int, diagnostics: list[str],
+) -> PreparedRetrieval:
+    return PreparedRetrieval(
+        selected,
+        {
+            doc.identifier: DocumentarySource(
+                {page.number: page.text for page in doc.pages},
+                {page.number: (page.text,) for page in packed.pages},
+            )
+            for doc, packed in zip(original, selected, strict=True)
+        },
+        tokens, tuple(diagnostics),
+    )
+
+
+def _count(documents: tuple[_Document, ...], count_tokens: Callable[[list[dict]], int]) -> int:
+    tokens = count_tokens(_payload(documents))
+    if type(tokens) is not int or tokens < 0:
+        raise RetrievalError("The full-request token count could not be verified")
+    return tokens
+
+
+def _fit_pages(
+    documents: tuple[_Document, ...], mandatory: tuple[_PageKey, ...], optional: tuple[_PageKey, ...],
+    count_tokens: Callable[[list[dict]], int], max_tokens: int, full_tokens: int,
+) -> tuple[tuple[_Document, ...], int]:
+    """Select pages by priority without exceeding the token budget."""
+    def subset(size: int) -> tuple[_Document, ...]:
+        keys = set(mandatory + optional[:size])
+        return tuple(_Document(doc.identifier, tuple(
+            page for page in doc.pages if (doc.identifier, page.number) in keys
+        )) for doc in documents)
+
+    chosen = subset(len(optional))
+    tokens = full_tokens if chosen == documents else _count(chosen, count_tokens)
+    if tokens <= max_tokens:
+        return chosen, tokens
+
+    if optional:
+        chosen = subset(0)
+        tokens = _count(chosen, count_tokens)
+    if tokens > max_tokens:
+        raise RetrievalError("Required covers or fallback document text exceed the input budget")
+
+    low, high = 0, len(optional)
+    while high - low > 1:
+        middle = (low + high) // 2
+        candidate = subset(middle)
+        counted = _count(candidate, count_tokens)
+        if counted <= max_tokens:
+            low, chosen, tokens = middle, candidate, counted
+        else:
+            high = middle
+    return chosen, tokens
+
+
+def _fuse(lexical: Sequence[int], semantic: Sequence[int]) -> list[int]:
+    scores: dict[int, float] = defaultdict(float)
+    for ranking in (lexical, semantic):
+        for rank, page in enumerate(tuple(dict.fromkeys(ranking))[:_RANK_DEPTH], 1):
+            scores[page] += 0.5 / (_RRF_K + rank)
+    return sorted(scores, key=lambda page: (-scores[page], page))
+
+
+def _select_pages(
+    documents: tuple[_Document, ...], lexical: _Rankings, semantic: _Rankings,
+) -> tuple[_PageKey, ...]:
+    fused = {}
+    empty = ((),) * len(RETRIEVAL_QUERIES)
+    for doc in documents:
+        fused[doc.identifier] = tuple(
+            _fuse(left, right)[:_PAGES_PER_TOPIC]
+            for left, right in zip(lexical.get(doc.identifier, empty), semantic.get(doc.identifier, empty), strict=True)
+        )
+    direct: list[_PageKey] = []
+    for rank in range(_PAGES_PER_TOPIC):
+        for essential in (True, False):
+            for topic, query in enumerate(RETRIEVAL_QUERIES):
+                if query.essential != essential:
+                    continue
+                for doc in documents:
+                    pages = fused[doc.identifier][topic]
+                    if rank < len(pages):
+                        direct.append((doc.identifier, pages[rank]))
+
+    direct = list(dict.fromkeys(direct))
+    page_counts = {doc.identifier: len(doc.pages) for doc in documents}
+    adjacent = [
+        (identifier, neighbor)
+        for identifier, page in direct for neighbor in (page - 1, page + 1)
+        if 1 <= neighbor <= page_counts[identifier]
+    ]
+    return tuple(dict.fromkeys([*((doc.identifier, 1) for doc in documents), *direct, *adjacent]))
+
+
+def _bm25(documents: tuple[_Document, ...], queries: tuple[str, ...]) -> _Rankings:
+    from rank_bm25 import BM25Okapi
+
+    query_words = [_WORD.findall(query.casefold()) for query in queries]
+    results = {}
+    for doc in documents:
+        corpus = [(page.number, _WORD.findall(page.text.casefold())) for page in doc.pages]
+        corpus = [(number, words) for number, words in corpus if words]
+        if not corpus:
+            results[doc.identifier] = ((),) * len(queries)
+            continue
+        index = BM25Okapi([words for _, words in corpus])
+        topic_ranks = []
+        for words in query_words:
+            terms = set(words)
+            scores = index.get_scores(words)
+            ranked = sorted(
+                ((score, page) for score, (page, tokens) in zip(scores, corpus, strict=True)
+                 if terms.intersection(tokens) and isfinite(score)),
+                key=lambda hit: (-hit[0], hit[1]),
+            )
+            topic_ranks.append(tuple(page for _, page in ranked[:_RANK_DEPTH]))
+        results[doc.identifier] = tuple(topic_ranks)
+    return results
+
+
+def _chunks(text: str, tokenizer, max_length: int) -> list[str]:
+    """Split page text into overlapping chunks using the MiniLM tokenizer."""
+    if _CHUNK_TOKENS + tokenizer.num_special_tokens_to_add(pair=False) > max_length:
+        raise ValueError("MiniLM does not support the approved chunk window")
+    offsets = tokenizer(
+        text, add_special_tokens=False, truncation=False,
+        return_offsets_mapping=True, verbose=False,
+    )["offset_mapping"]
+    chunks = []
+    for start in range(0, len(offsets), _CHUNK_TOKENS - _CHUNK_OVERLAP):
+        window = offsets[start:start + _CHUNK_TOKENS]
+        chunk = text[window[0][0]:window[-1][1]]
+        # A window can start mid-word: re-tokenizing it must not truncate it.
+        if len(tokenizer.encode(chunk, add_special_tokens=True, verbose=False)) > max_length:
+            raise ValueError("A MiniLM chunk would be truncated")
+        chunks.append(chunk)
+        if start + _CHUNK_TOKENS >= len(offsets):
+            break
+    return chunks
+
+
+def _semantic(documents: tuple[_Document, ...], queries: tuple[str, ...]) -> _Rankings:
+    import os
+
+    os.environ["LANGSMITH_TRACING"] = "false"
+    os.environ["LANGCHAIN_TRACING_V2"] = "false"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    from langchain_huggingface import HuggingFaceEmbeddings
+    embeddings = HuggingFaceEmbeddings(
+        model_name=MINILM_MODEL,
+        model_kwargs={"device": "cpu", "local_files_only": True, "trust_remote_code": False},
+    )
+    return _rank_vectors(documents, queries, embeddings, embeddings._client)
+
+
+def _rank_vectors(documents: tuple[_Document, ...], queries: tuple[str, ...], embeddings, encoder) -> _Rankings:
+    from qdrant_client import QdrantClient
+
+    vectors = embeddings.embed_documents(list(queries))
+    results: _Rankings = {}
+    with closing(QdrantClient(location=":memory:")) as client:
+        for doc in documents:
+            try:
+                results[doc.identifier] = _rank_document_vectors(doc, vectors, embeddings, encoder, client)
+            except (ValueError, RuntimeError, OSError):
+                continue
+    return results
+
+
+def _rank_document_vectors(doc: _Document, vectors, embeddings, encoder, client) -> tuple[tuple[int, ...], ...]:
+    from langchain_qdrant import QdrantVectorStore
+    from qdrant_client import models
+
+    texts, metadata = [], []
+    for page in doc.pages:
+        for index, chunk in enumerate(_chunks(page.text, encoder.tokenizer, encoder.max_seq_length)):
+            texts.append(chunk)
+            metadata.append({"document_id": doc.identifier, "page": page.number, "chunk": index})
+    if not texts:
+        return ((),) * len(vectors)
+
+    client.create_collection(
+        doc.identifier, vectors_config=models.VectorParams(
+            size=encoder.get_sentence_embedding_dimension(), distance=models.Distance.COSINE,
+        ),
+    )
+    store = QdrantVectorStore(
+        client, doc.identifier, embedding=embeddings, validate_collection_config=False,
+    )
+    store.add_texts(texts, metadatas=metadata)
+    ranks = []
+    for vector in vectors:
+        # A few long pages can fill a chunk top-k. Read scores before limiting distinct pages.
+        hits = store.similarity_search_with_score_by_vector(vector, k=len(texts))
+        best: dict[int, float] = {}
+        for chunk, score in hits:
+            page = chunk.metadata["page"]
+            if isfinite(score):
+                best[page] = max(score, best.get(page, score))
+        ranks.append(tuple(sorted(best, key=lambda page: (-best[page], page))[:_RANK_DEPTH]))
+    return tuple(ranks)
+
+
+def _run_retriever(
+    worker: Callable[[tuple[_Document, ...], tuple[str, ...]], _Rankings],
+    documents: tuple[_Document, ...], queries: tuple[str, ...], timeout: float,
+    label: str, diagnostics: list[str],
+) -> _Rankings:
+    try:
+        # Pass only page text to the retrieval workers.
+        rankings = _run_timed(worker, timeout, documents, queries)
+    except (WorkerError, RetrievalError, OSError) as error:
+        diagnostics.append(f"{label} failed: {error}")
+        return {}
+    diagnostics.extend(f"{label} failed for {doc.identifier}" for doc in documents if doc.identifier not in rankings)
+    return rankings

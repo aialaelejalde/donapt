@@ -16,6 +16,8 @@ from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
 from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.legal_review.validator import OPERATIONS
+from backend.technical_extraction import extraction
+from backend.technical_extraction.validation import validate_extraction
 from backend.workflow import run
 
 
@@ -25,6 +27,24 @@ DOWNLOAD_URL = "https://publisher.example/manual.pdf?edition=1"
 PDF = b"%PDF-1.7 synthetic bytes"
 PAGES = [{"page": 1, "text": "X100 Manual", "origin": "native", "error": None}]
 MATCH = DocumentIdentity("match", "Manual for the model.", [{"page": 1, "quote": "X100 Manual"}])
+
+
+@pytest.fixture(autouse=True)
+def extraction_stage(monkeypatch):
+    unknown = {"value": "unknown", "evidence": []}
+    validated = validate_extraction({
+        "equipment": {"type": unknown, "description": unknown}, "requirements": [], "sources": [],
+    }, {}, model="X100")
+    extract = Mock(return_value=validated)
+    monkeypatch.setattr(run, "extract_technical_requirements", extract)
+    return extract
+
+
+@pytest.fixture(autouse=True)
+def identity_count(monkeypatch):
+    counter = Mock(return_value=100)
+    monkeypatch.setattr(document_identity, "count_input_tokens", counter)
+    return counter
 
 
 @pytest.fixture
@@ -117,7 +137,7 @@ def finish_assessment(model="X100"):
     return assessment
 
 
-def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results(monkeypatch):
+def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results(monkeypatch, extraction_stage):
     candidates = [
         DocumentCandidate(f"https://publisher.example/manual-{index}.pdf", PRIMARY, "observed_link")
         for index in range(6)
@@ -149,6 +169,11 @@ def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results
     assert [document.candidate for document in authorized] == candidates[:3]
     assert all(document.legal_review is granted for document in authorized)
     assert all(document.identity is MATCH for document in authorized)
+    extraction_stage.assert_called_once_with("Acme", "X100 Rev B", "not_specified", authorized)
+    assert assessment.extraction_status == "completed"
+    assert assessment.extraction_result is extraction_stage.return_value
+    assert assessment.advance() == ()
+    extraction_stage.assert_called_once()
 
 
 def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(monkeypatch):
@@ -708,7 +733,7 @@ def test_web_review_reuses_only_same_normalized_source_and_prepared_pdf(target_s
 
 
 def test_web_review_stays_document_specific_across_clarifications_and_assessments(
-    target_specific_legal_sources,
+    target_specific_legal_sources, identity_count, extraction_stage,
 ):
     trace, search, restricted_url, _ = target_specific_legal_sources
     search.return_value = [{"url": url} for url in [DOWNLOAD_URL, restricted_url, PRIMARY]]
@@ -717,6 +742,8 @@ def test_web_review_stays_document_specific_across_clarifications_and_assessment
 
     for assessment in (first, second):
         assert [variant.name for variant in assessment.advance()] == ["X100-A"]
+        assert assessment.extraction_status == "pending"
+    extraction_stage.assert_not_called()
     assert trace.web.call_args_list == [call(PRIMARY, DOWNLOAD_URL)] * 2
 
     assert first.respond_to_clarification("detected", "X100-A") == ()
@@ -733,3 +760,100 @@ def test_web_review_stays_document_specific_across_clarifications_and_assessment
     assert trace.download.call_args_list == [call(DOWNLOAD_URL)] * 2
     assert trace.internal.call_args_list == [call(DOWNLOAD_URL)] * 2
     assert trace.identity.call_args_list == [call("X100"), call("X100"), call("X100-A")]
+    assert identity_count.call_count == 3
+    assert extraction_stage.call_args_list == [
+        call("Acme", "X100-A", "specified", first.documents),
+        call("Acme", "X100", "unknown", second.documents),
+    ]
+
+
+def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
+    monkeypatch, phases, identity_count, extraction_stage, caplog,
+):
+    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
+    phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
+    identity_count.side_effect = RuntimeError("Counter unavailable.")
+    generate = Mock()
+    monkeypatch.setattr(document_identity, "create_response", generate)
+
+    assessment = finish_assessment()
+
+    assert assessment.documents == ()
+    assert assessment.extraction_status == "skipped"
+    assert assessment.extraction_error is None
+    assert "Document identification failed: Counter unavailable." in caplog.text
+    identity_count.assert_called_once()
+    generate.assert_not_called()
+    extraction_stage.assert_not_called()
+
+
+def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
+    monkeypatch, phases, extraction_stage,
+):
+    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], RuntimeError(), [], []]))
+    phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
+    monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
+    extraction_stage.side_effect = TimeoutError("deadline exceeded")
+
+    assessment = finish_assessment()
+
+    assert assessment.search_status == "partial"
+    assert len(assessment.documents) == 1
+    assert assessment.extraction_status == "technical_error"
+    assert assessment.extraction_result is None
+    assert assessment.extraction_error == "deadline exceeded"
+    assert assessment.advance() == ()
+    extraction_stage.assert_called_once()
+
+
+def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, extraction_stage, identity_count):
+    denied_url = "https://publisher.example/denied.pdf"
+    candidates = [DocumentCandidate(url, PRIMARY, "observed_link") for url in (denied_url, DOWNLOAD_URL)]
+    monkeypatch.setattr(run, "search_documents", Mock(side_effect=[candidates, [], [], []]))
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        document = pdf.tobytes()
+
+    def legal(url, _source):
+        web = WebReview("internal_review_required", None, {})
+        if url == denied_url:
+            operations = [{"operation": operation, "status": "RESTRICTED" if operation == "AI_PROCESSING" else "ALLOWED"}
+                          for operation in OPERATIONS]
+            return run.LegalReviewResult("restricted", web, pdf_review=PdfReview("restricted", operations))
+        return run.LegalReviewResult("authorized", web, pdf_review=PdfReview("authorized", pages=PAGES), pdf=document)
+
+    monkeypatch.setattr(run, "run_legal_review", legal)
+    monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
+    counter = Mock(return_value=100)
+    monkeypatch.setattr(extraction, "count_input_tokens", counter)
+    identity = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence, "variants": []}
+    unknown = {"value": "unknown", "evidence": []}
+    assessment_payload = {
+        "equipment": {"type": unknown, "description": unknown}, "requirements": [], "sources": [],
+    }
+
+    def reply(content):
+        return {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(content)}]},
+        ]}
+
+    identify = Mock(return_value=reply(identity))
+    generate = Mock(return_value=reply(assessment_payload))
+    monkeypatch.setattr(document_identity, "create_response", identify)
+    monkeypatch.setattr(extraction, "run_timed", generate)
+
+    assessment = finish_assessment()
+
+    assert assessment.extraction_status == "completed"
+    assert assessment.extraction_error is None
+    assert all(item.value.type == "unknown" for item in assessment.extraction_result.requirements)
+    assert [doc.candidate.document_url for doc in assessment.documents] == [DOWNLOAD_URL]
+    identity_count.assert_called_once_with(identify.call_args.args[0])
+    payload = generate.call_args.args[2]
+    counter.assert_called_once_with(payload)
+    generate.assert_called_once()
+    assert json.loads(payload["input"])["documents"] == [
+        {"document_id": "doc_1", "pages": [{"page": 1, "text": "X100 Manual"}]},
+    ]

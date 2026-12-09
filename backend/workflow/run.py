@@ -25,6 +25,8 @@ from backend.legal_review.interpreter import (
     interpret_pdf_review,
     interpret_web_review,
 )
+from backend.technical_extraction.extraction import extract_technical_requirements
+from backend.technical_extraction.validation import ValidatedExtraction
 
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
@@ -42,6 +44,9 @@ class AssessmentWorkflow:
         self.variant_status: Literal["not_specified", "specified", "unknown"] = "not_specified"
         self.pending_variants: tuple[DocumentVariant, ...] = ()
         self.search_status: Literal["pending", "completed", "partial", "technical_error"] = "pending"
+        self.extraction_status: Literal["pending", "skipped", "completed", "technical_error"] = "pending"
+        self.extraction_result: ValidatedExtraction | None = None
+        self.extraction_error: str | None = None
         self.complete = False
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
@@ -70,7 +75,7 @@ class AssessmentWorkflow:
         return tuple(self._variants.values())
 
     def advance(self) -> tuple[DocumentVariant, ...]:
-        """Advance until clarification is required or document collection completes."""
+        """Advance until clarification is required or extraction reaches an outcome."""
         if self.pending_variants or self.complete:
             return self.pending_variants
         current = model_comparison_key(self.model)
@@ -99,6 +104,19 @@ class AssessmentWorkflow:
         self.complete = True
         self._web_cache.clear()
         self._legal_cache.clear()
+        if not self.documents:
+            self.extraction_status = "skipped"
+            return ()
+        try:
+            self.extraction_result = extract_technical_requirements(
+                self.manufacturer, self.model, self.variant_status, self.documents,
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            self.extraction_error = str(error)
+            self.extraction_status = "technical_error"
+            _LOGGER.warning("Technical extraction failed: %s", error)
+        else:
+            self.extraction_status = "completed" if self.extraction_result is not None else "skipped"
         return ()
 
     def respond_to_clarification(

@@ -4,27 +4,55 @@ sending requests and receiving model responses.
 """
 
 import json
+import logging
 import os
 from contextlib import closing
 from time import monotonic
 
 import requests
 
+from backend.integrations.temporary_process import WorkerError, run_timed
 from backend.settings import (
     OPENAI_CONNECT_TIMEOUT,
     OPENAI_MAX_RESPONSE_BYTES,
     OPENAI_REQUEST_TIMEOUT,
+    OPENAI_TOKEN_COUNT_TIMEOUT,
 )
 
 OPENAI_URL = "https://api.openai.com/v1/responses"
+OPENAI_TOKEN_COUNT_URL = f"{OPENAI_URL}/input_tokens"
+_LOGGER = logging.getLogger(__name__)
 
 
-def create_response(payload: dict) -> dict:
+def create_response(payload: dict, timeout: float = OPENAI_REQUEST_TIMEOUT) -> dict:
     """Send a request to OpenAI without automatic retries.
 
     Disable response storage and limit the response size to
     prevent unexpected memory usage. Return the parsed JSON.
     """
+    return _post(OPENAI_URL, {**payload, "store": False, "stream": False}, timeout)
+
+
+def count_input_tokens(payload: dict) -> int:
+    """Count input tokens using the OpenAI API."""
+    body = {key: value for key, value in payload.items() if key not in {"store", "stream", "max_output_tokens"}}
+    started = monotonic()
+    try:
+        response = run_timed(_post, OPENAI_TOKEN_COUNT_TIMEOUT, OPENAI_TOKEN_COUNT_URL, body, OPENAI_TOKEN_COUNT_TIMEOUT)
+        tokens = response.get("input_tokens")
+        if type(tokens) is not int or tokens < 0:
+            raise RuntimeError("OpenAI returned an invalid input token count.")
+    except TimeoutError:
+        raise RuntimeError("OpenAI input token count timed out.") from None
+    except (WorkerError, OSError) as error:
+        raise RuntimeError(f"OpenAI input token count failed: {error}.") from None
+    finally:
+        _LOGGER.info("OpenAI input token count took %.3f s", monotonic() - started)
+    return tokens
+
+
+def _post(url: str, payload: dict, timeout: float) -> dict:
+    """Send data to the OpenAI API and validate the response."""
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("OPENAI_API_KEY is not configured.")
@@ -32,22 +60,22 @@ def create_response(payload: dict) -> dict:
     try:
         request = requests.Request(
             "POST",
-            OPENAI_URL,
+            url,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
                 "Accept-Encoding": "identity",
             },
-            json={**payload, "store": False, "stream": False},
+            json=payload,
         ).prepare()
 
-        deadline = monotonic() + OPENAI_REQUEST_TIMEOUT
+        deadline = monotonic() + timeout
         # Prevent automatic redirects and cookie handling.
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
             with adapter.send(
                 request,
                 stream=True,
-                timeout=(OPENAI_CONNECT_TIMEOUT, OPENAI_REQUEST_TIMEOUT),
+                timeout=(min(OPENAI_CONNECT_TIMEOUT, timeout), timeout),
                 verify=True,
                 proxies={},
             ) as response:

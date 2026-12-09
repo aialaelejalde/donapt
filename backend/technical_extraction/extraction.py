@@ -1,3 +1,110 @@
 """Prepare the technical extraction prompt and documentary context, request
 structured specifications from the language model, and process its response.
 """
+
+import json
+import logging
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+from time import monotonic
+
+from backend.document_search.collection import AuthorizedDocument
+from backend.integrations.openai import completed_output, count_input_tokens, create_response, read_output_json
+from backend.integrations.temporary_process import run_timed
+from backend.settings import (
+    TECHNICAL_EXTRACTION_MODEL, TECHNICAL_EXTRACTION_REASONING_EFFORT, TECHNICAL_EXTRACTION_TIMEOUT,
+    TECHNICAL_INPUT_TOKENS, TECHNICAL_OUTPUT_TOKENS,
+)
+from backend.technical_extraction.catalogue import CONDITION_PARAMETERS, PARAMETERS
+from backend.technical_extraction.retrieval import prepare_retrieval
+from backend.technical_extraction.schema import structured_output_schema
+from backend.technical_extraction.validation import ValidatedExtraction, validate_extraction
+
+
+_PROMPT = Path(__file__).with_name("prompts") / "technical_extraction.txt"
+_LOGGER = logging.getLogger(__name__)
+
+
+def extract_technical_requirements(
+    manufacturer: str, model: str, variant_status: str, documents: Sequence[AuthorizedDocument],
+) -> ValidatedExtraction | None:
+    """Extract once from the final authorized collection, or skip an empty collection."""
+    if not documents:
+        return None
+
+    base = {
+        "model": TECHNICAL_EXTRACTION_MODEL,
+        "reasoning": {"effort": TECHNICAL_EXTRACTION_REASONING_EFFORT},
+        "instructions": _instructions(),
+        "text": {"format": {
+            "type": "json_schema", "name": "technical_extraction",
+            "strict": True, "schema": structured_output_schema(),
+        }},
+        "store": False,
+        "truncation": "disabled",
+        "max_output_tokens": TECHNICAL_OUTPUT_TOKENS,
+    }
+
+    def request(content: list[dict]) -> dict:
+        return {**base, "input": json.dumps({
+            "manufacturer": manufacturer,
+            "model": model,
+            "variant_status": variant_status,
+            "documents": content,
+        }, ensure_ascii=False)}
+
+    started = monotonic()
+    try:
+        prepared = prepare_retrieval(
+            documents, model, count_tokens=lambda content: count_input_tokens(request(content)),
+        )
+    finally:
+        _LOGGER.info("Technical retrieval took %.3f s", monotonic() - started)
+    if type(prepared.input_tokens) is not int or not 0 <= prepared.input_tokens <= TECHNICAL_INPUT_TOKENS:
+        raise RuntimeError("The technical extraction input budget could not be verified.")
+    for diagnostic in prepared.diagnostics:
+        _LOGGER.warning("Technical retrieval: %s", diagnostic)
+
+    started = monotonic()
+    try:
+        response = run_timed(
+            create_response, TECHNICAL_EXTRACTION_TIMEOUT, request(prepared.payload()), TECHNICAL_EXTRACTION_TIMEOUT,
+        )
+    finally:
+        _LOGGER.info("Technical generation took %.3f s; counted input tokens=%d",
+                     monotonic() - started, prepared.input_tokens)
+
+    usage = response.get("usage")
+    usage = {
+        key: usage[key] for key in ("input_tokens", "output_tokens")
+        if isinstance(usage, dict) and type(usage.get(key)) is int
+    }
+    _LOGGER.info("Technical generation reported usage: %s", usage)
+    if usage.get("output_tokens", -1) >= TECHNICAL_OUTPUT_TOKENS or response.get("incomplete_details"):
+        raise ValueError("OpenAI returned an incomplete or output-limited technical extraction.")
+    output = completed_output(response)
+    if any(item["type"] == "function_call" for item in output):
+        raise ValueError("Technical extraction does not allow tool calls.")
+    started = monotonic()
+    result = validate_extraction(read_output_json(output), prepared.evidence, model=model)
+    _LOGGER.info("Technical validation took %.3f s; %d diagnostics",
+                 monotonic() - started, len(result.diagnostics))
+    return result
+
+
+def _instructions() -> str:
+    """Build the extraction instructions using the technical catalogue and supported conditions."""
+    catalogue = {
+        name: {**asdict(parameter), "value_types": parameter.allowed_types}
+        for name, parameter in PARAMETERS.items()
+    }
+    conditions = {
+        name: {**asdict(parameter), "value_types": parameter.allowed_types}
+        for name, parameter in CONDITION_PARAMETERS.items()
+    }
+    return (
+        _PROMPT.read_text(encoding="utf-8")
+        .replace("{{technical_catalogue}}", json.dumps(catalogue, ensure_ascii=False))
+        .replace("{{supported_condition_parameters}}", json.dumps(conditions, ensure_ascii=False))
+    )
