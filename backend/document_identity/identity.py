@@ -18,10 +18,10 @@ from backend.integrations.openai import (
 from backend.settings import (
     DOCUMENT_IDENTITY_EDGE_PAGES,
     DOCUMENT_IDENTITY_INPUT_TOKENS,
+    DOCUMENT_IDENTITY_MODEL,
     DOCUMENT_IDENTITY_OUTPUT_TOKENS,
     DOCUMENT_IDENTITY_RADIUS,
-    LEGAL_MODEL,
-    LEGAL_REASONING_EFFORT,
+    DOCUMENT_IDENTITY_REASONING_EFFORT,
 )
 
 
@@ -75,10 +75,11 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
 
     instructions = _PROMPT.read_text(encoding="utf-8")
     verified = None
+    verified_tokens = None
     rejected: set[tuple[tuple[int, str], ...]] = set()
 
     def fits(selected: list[dict]) -> bool:
-        nonlocal verified
+        nonlocal verified, verified_tokens
         key = tuple((record["page"], record["text"]) for record in selected)
         if key in rejected:
             return False
@@ -90,19 +91,27 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
             rejected.add(key)
             return False
         verified = payload
+        verified_tokens = tokens
         return True
 
     selected = select_identity_content(pages, model, fits=fits)
     if verified is None or not any(record["text"].strip() for record in selected):
         raise ValueError("No readable, budget-verified document identity content.")
     started = monotonic()
-    response = create_response(verified)
+    response = None
+    try:
+        response = create_response(verified)
+    finally:
+        _LOGGER.info("Document identity generation took %.3f s; counted input tokens=%s",
+                     monotonic() - started, verified_tokens)
+        if response is None:
+            _LOGGER.info("Document identity generation reported usage: %s", None)
     usage = response.get("usage")
     if isinstance(usage, dict):
         usage = {key: usage[key] for key in ("input_tokens", "output_tokens") if type(usage.get(key)) is int}
     else:
-        usage = {}
-    _LOGGER.info("Document identity generation took %.3f s; reported usage: %s", monotonic() - started, usage)
+        usage = None
+    _LOGGER.info("Document identity generation reported usage: %s", usage)
     output = completed_output(response)
     if any(item["type"] == "function_call" for item in output):
         raise ValueError("Document identification does not allow tool calls.")
@@ -114,8 +123,8 @@ def build_identity_request(
 ) -> dict:
     """Build the complete request for already selected identity evidence."""
     return {
-        "model": LEGAL_MODEL,
-        "reasoning": {"effort": LEGAL_REASONING_EFFORT},
+        "model": DOCUMENT_IDENTITY_MODEL,
+        "reasoning": {"effort": DOCUMENT_IDENTITY_REASONING_EFFORT},
         "instructions": instructions if instructions is not None else _PROMPT.read_text(encoding="utf-8"),
         "input": json.dumps({
             "manufacturer": manufacturer,

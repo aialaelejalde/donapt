@@ -4,6 +4,7 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from time import monotonic
 
 from backend.document_identity.identity import DocumentIdentity
 from backend.document_search.provenance import DocumentCandidate, url_deduplication_key
@@ -43,6 +44,7 @@ class CandidateRecord:
     legal_review: LegalReviewResult | None = None
     identities: dict[str, DocumentIdentity | None] = field(default_factory=dict)
     last_identity: DocumentIdentity | None = None
+    identity_failures: dict[str, str] = field(default_factory=dict)
 
 
 class DocumentCollection:
@@ -58,7 +60,7 @@ class DocumentCollection:
         self._manufacturer = manufacturer
         self._build_queries = build_queries
         self._search = search
-        self._reviewed: dict[str, CandidateRecord] = {}
+        self._reviewed: dict[tuple[str, str, str], CandidateRecord] = {}
         self.change_model(model)
 
     def change_model(self, model: str) -> None:
@@ -85,6 +87,14 @@ class DocumentCollection:
         return tuple(self._matches)
 
     @property
+    def identity_failures(self) -> tuple[tuple[DocumentCandidate, str], ...]:
+        """Return technical identification failures for the current model."""
+        return tuple(
+            (record.candidate, record.identity_failures[self._model])
+            for record in self._reviewed.values() if self._model in record.identity_failures
+        )
+
+    @property
     def target_reached(self) -> bool:
         """Report whether enough matching documents have been collected."""
         return len(self._matches) >= MATCHED_DOCUMENT_TARGET
@@ -101,6 +111,7 @@ class DocumentCollection:
                     return None
                 self._query_number, query_text = query
                 self._submitted_count = 0
+                started = monotonic()
                 try:
                     self._candidates.extend(self._search(query_text, self._model))
                 except (RuntimeError, ValueError) as error:
@@ -108,6 +119,8 @@ class DocumentCollection:
                     _LOGGER.warning("Document search query %d failed: %s", self._query_number, error)
                 else:
                     self.successful_queries += 1
+                finally:
+                    _LOGGER.info("Document search query %d took %.3f s", self._query_number, monotonic() - started)
                 continue
             candidate = self._candidates.popleft()
             try:
@@ -126,13 +139,17 @@ class DocumentCollection:
         self._reviewed[url_deduplication_key(record.candidate.document_url)] = record
 
     def record_identity(
-        self, record: CandidateRecord, identity: DocumentIdentity | None
+        self, record: CandidateRecord, identity: DocumentIdentity | None, *, failure: str | None = None,
     ) -> AuthorizedDocument | None:
         """Store the latest outcome and count a match for the current model."""
         legal = record.legal_review
         if legal is None or legal.decision != "authorized":
             raise ValueError("Cannot record identity for an unauthorized document.")
         record.identities[self._model] = identity
+        if failure is not None:
+            record.identity_failures[self._model] = failure
+        elif identity is not None:
+            record.identity_failures.pop(self._model, None)
         record.last_identity = identity
         if identity is None or identity.status != "match":
             return None

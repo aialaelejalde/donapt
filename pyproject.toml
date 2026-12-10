@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9,<10"]
+dev = ["langchain-core>=1.2.11,<2", "pytest>=9,<10"]
 
 [tool.setuptools.packages.find]
 include = ["backend", "backend.*"]

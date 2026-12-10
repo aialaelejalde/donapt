@@ -13,6 +13,7 @@ from backend.document_search import search as document_search
 from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
+from backend.integrations.temporary_process import SafeWorkerError
 from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.legal_review.validator import OPERATIONS
@@ -379,8 +380,8 @@ def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collecti
     assert [document.candidate for document in documents] == candidates[4:]
     assert search.call_count == 3
     assert identify.call_count == review.call_count == 7
-    assert "OpenAI request timed out." in caplog.text
-    assert "Invalid identity evidence." in caplog.text
+    assert "Identity processing failed." in caplog.text
+    assert "Invalid identity input or response." in caplog.text
 
 
 def test_authorized_pdf_flows_to_real_identity_stage_without_redownload(monkeypatch, phases):
@@ -773,7 +774,7 @@ def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
     candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
     phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
-    identity_count.side_effect = RuntimeError("Counter unavailable.")
+    identity_count.side_effect = SafeWorkerError("Counter unavailable.")
     generate = Mock()
     monkeypatch.setattr(document_identity, "create_response", generate)
 
@@ -782,6 +783,7 @@ def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
     assert assessment.documents == ()
     assert assessment.extraction_status == "skipped"
     assert assessment.extraction_error is None
+    assert assessment.identity_failures == ((candidate, "Counter unavailable."),)
     assert "Document identification failed: Counter unavailable." in caplog.text
     identity_count.assert_called_once()
     generate.assert_not_called()
@@ -806,6 +808,21 @@ def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
     assert assessment.extraction_error == "deadline exceeded"
     assert assessment.advance() == ()
     extraction_stage.assert_called_once()
+
+
+def test_identity_failure_history_does_not_leak_into_another_model_round():
+    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    documents = DocumentCollection("Acme", "X100", run.build_document_queries, lambda *_: [candidate])
+    record = documents.next_candidate()
+    documents.record_legal_review(record, run.LegalReviewResult("authorized", WebReview("authorized", [], {})))
+    assert documents.record_identity(record, None, failure="Counter unavailable.") is None
+    assert documents.identity_failures == ((candidate, "Counter unavailable."),)
+
+    documents.change_model("X100-A")
+    assert documents.identity_failures == ()
+    for status in ("mismatch", "not_confirmed"):
+        assert documents.record_identity(record, DocumentIdentity(status, "Evidence reviewed.", [])) is None
+        assert documents.identity_failures == ()
 
 
 def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, extraction_stage, identity_count):

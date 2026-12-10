@@ -3,6 +3,7 @@
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from time import monotonic
 from typing import Literal
 
 from backend.document_identity.identity import DocumentVariant, identify_document, model_comparison_key
@@ -13,6 +14,7 @@ from backend.document_search.collection import (
     LegalReviewResult,
 )
 from backend.document_search.download import download_pdf
+from backend.document_search.provenance import DocumentCandidate
 from backend.document_search.search import build_document_queries, search_documents
 from backend.integrations.public_web import (
     UnsafeAddress,
@@ -20,6 +22,7 @@ from backend.integrations.public_web import (
     page_url,
     prepare_https_url,
 )
+from backend.integrations.temporary_process import SafeWorkerError
 from backend.legal_review.interpreter import (
     WebReview,
     interpret_pdf_review,
@@ -63,6 +66,11 @@ class AssessmentWorkflow:
         if not self.complete:
             raise RuntimeError("Document collection is not complete.")
         return self._collection.matches
+
+    @property
+    def identity_failures(self) -> tuple[tuple[DocumentCandidate, str], ...]:
+        """Return safe identification errors for candidates in the current model round."""
+        return self._collection.identity_failures
 
     @property
     def variants(self) -> tuple[DocumentVariant, ...]:
@@ -158,17 +166,30 @@ class AssessmentWorkflow:
             self._collection.record_legal_review(record, legal)
         if legal.decision != "authorized":
             return None
+        failure = None
         if self.model in record.identities:
             identity = record.identities[self.model]
         else:
             identity = None
+            started = monotonic()
             try:
                 if not legal.pdf or not legal.pdf_review or not legal.pdf_review.pages:
                     raise ValueError("Authorized PDF or page records are missing.")
                 identity = identify_document(self.manufacturer, self.model, legal.pdf_review.pages)
             except (ValueError, RuntimeError, OSError) as error:
-                _LOGGER.warning("Document identification failed: %s", error)
-        return self._collection.record_identity(record, identity)
+                if isinstance(error, SafeWorkerError):
+                    failure = str(error)
+                elif isinstance(error, ValueError):
+                    failure = "Invalid identity input or response."
+                elif isinstance(error, OSError):
+                    failure = "Identity processing could not access a local resource."
+                else:
+                    failure = "Identity processing failed."
+                _LOGGER.warning("Document identification failed: %s", failure)
+            finally:
+                _LOGGER.info("Document identification took %.3f s; outcome=%s", monotonic() - started,
+                             identity.status if identity is not None else "technical_error")
+        return self._collection.record_identity(record, identity, failure=failure)
 
 
 def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewResult:
@@ -180,7 +201,11 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
     if web_review.decision != "internal_review_required":
         return LegalReviewResult(web_review.decision, web_review)
 
-    download = download_pdf(document_url)
+    started = monotonic()
+    try:
+        download = download_pdf(document_url)
+    finally:
+        _LOGGER.info("PDF download took %.3f s", monotonic() - started)
     if download.error is not None or not download.pdf:
         decision = (
             "verification_incomplete"

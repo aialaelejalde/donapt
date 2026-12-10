@@ -1,5 +1,7 @@
 """Extracts text from PDF documents."""
 
+import logging
+from contextlib import ExitStack
 from math import ceil, sqrt
 from time import monotonic
 from unicodedata import category
@@ -17,11 +19,22 @@ from backend.settings import (
 )
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 def extract_pdf_pages(pdf: bytes) -> list[dict]:
     """Return one text result per physical page, recording its origin or failure."""
     pages = []
     ocr_time_left = float(OCR_DOCUMENT_TIMEOUT)
-    with pymupdf.open(stream=pdf, filetype="pdf") as document:
+    started = monotonic()
+
+    def report_timing() -> None:
+        _LOGGER.info("PDF text processing took %.3f s; OCR/rendering subset took %.3f s",
+                     monotonic() - started, OCR_DOCUMENT_TIMEOUT - ocr_time_left)
+
+    with ExitStack() as stack:
+        stack.callback(report_timing)
+        document = stack.enter_context(pymupdf.open(stream=pdf, filetype="pdf"))
         if not document.is_pdf:
             raise ValueError("Expected a PDF document.")
         for index in range(document.page_count):

@@ -4,9 +4,11 @@
 from dataclasses import replace
 from decimal import Decimal
 import json
+from itertools import permutations
 import multiprocessing
 import os
 from pathlib import Path
+from runpy import run_path
 from time import monotonic, sleep
 from typing import get_args
 from unittest.mock import Mock, call
@@ -364,6 +366,40 @@ def test_rejected_conflict_member_leaves_diagnostic_not_a_resolved_conflict():
     result = documentary_result(first, second)
     assert next(item for item in result.requirements if item.parameter == "voltage").conflict_group is None
     assert any(item.location == "conflict_group" and item.record == "reported" for item in result.diagnostics)
+
+
+def test_equivalent_records_connect_explicit_conflicts_regardless_of_order():
+    quotes = {2: "Input: 230 VAC.", 3: "Supply: 230 VAC.", 4: "Input: 240 VAC.", 5: "Input: 250 VAC."}
+    records = [
+        requirement(
+            conflict_group=group, obligation=obligation,
+            value={"type": "numeric", "value": voltage, "unit": "VAC"},
+            evidence=[citation(quotes[page], page=page)],
+        )
+        for group, obligation, voltage, page in (
+            ("G1", "required", 230, 2), ("G2", "required", 230, 3),
+            ("G1", "recommended", 240, 4), ("G2", "recommended", 250, 5),
+        )
+    ]
+    for ordering in permutations(records):
+        result = documentary_result(*ordering, original=quotes)
+        values = {item.value.value: item for item in result.requirements if item.parameter == "voltage"}
+        assert set(values) == {230, 240, 250}
+        assert {item.conflict_group for item in values.values()} == {"G1"}
+        assert {item.page for item in values[230].evidence} == {2, 3}
+        assert not result.diagnostics
+
+
+def test_explicit_group_does_not_link_different_subjects():
+    result = documentary_result(
+        requirement(conflict_group="reported"),
+        requirement(conflict_group="reported", subject="External adapter",
+                    value={"type": "numeric", "value": 240, "unit": "VAC"},
+                    evidence=[citation("Input: 240 VAC.")]),
+        original={2: "Input: 230 VAC. Input: 240 VAC."},
+    )
+    assert all(item.conflict_group is None for item in result.requirements)
+    assert [item.record for item in result.diagnostics if item.location == "conflict_group"] == ["reported"]
 
 
 def test_rejected_scoped_essential_is_not_replaced_by_a_different_subject():
@@ -779,11 +815,40 @@ def test_extraction_never_generates_if_count_cannot_be_verified(extraction_api, 
     {"output": [{"type": "message", "content": [{"type": "output_text", "text": '{"equipment":'}]}]},
     {"output": [{"type": "message", "content": [{"type": "output_text", "text": "[]"}]}]},
 ])
-def test_unusable_extraction_is_an_error_not_an_unknown_result(extraction_api, changes):
+def test_unusable_extraction_is_an_error_not_an_unknown_result(extraction_api, changes, caplog):
     extraction_api.generate.return_value = {**_extraction_response(), **changes}
-    with pytest.raises(ValueError):
-        extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
+    with caplog.at_level("INFO", logger=extraction.__name__):
+        with pytest.raises(ValueError):
+            extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
     extraction_api.generate.assert_called_once()
+    assert str(extraction_api.generate.return_value["usage"]) in caplog.text
+
+
+def test_generation_timeout_records_unknown_usage_not_zero(extraction_api, caplog):
+    extraction_api.generate.side_effect = TimeoutError("deadline exceeded")
+    with caplog.at_level("INFO", logger=extraction.__name__):
+        with pytest.raises(TimeoutError):
+            extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
+    assert "counted input tokens=50000" in caplog.text
+    assert "reported usage: None" in caplog.text
+
+
+def test_experiment_environment_distinguishes_cache_reference_and_snapshot(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[2] / "donapt_validation" / "technical_extraction" / "environment.py"
+    if not script.is_file():
+        pytest.skip("requires the sibling validation workspace")
+    snapshot = run_path(str(script))["snapshot"]
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    model = tmp_path / "models--sentence-transformers--all-MiniLM-L6-v2"
+    assert snapshot()["minilm"] == {"cached_main_revision": None, "snapshot_present": False}
+    revision = "a" * 40
+    (model / "refs").mkdir(parents=True)
+    (model / "refs" / "main").write_text(revision, encoding="ascii")
+    assert snapshot()["minilm"] == {"cached_main_revision": revision, "snapshot_present": False}
+    config = model / "snapshots" / revision / "config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text("{}", encoding="ascii")
+    assert snapshot()["minilm"] == {"cached_main_revision": revision, "snapshot_present": True}
 
 
 def _blocked_generation(payload, timeout):

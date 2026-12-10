@@ -123,8 +123,8 @@ def validate_extraction(
         if len(members) == 1:
             incomplete.update((group, member) for member in members)
 
-    requirements = _consolidate(accepted)
-    requirements = _mark_conflicts(requirements, reported_conflicts, diagnostics)
+    requirements, memberships = _consolidate(accepted)
+    requirements = _mark_conflicts(requirements, memberships, reported_conflicts, diagnostics)
     requirements = _complete_essentials(requirements)
     equipment = EquipmentOverview(
         type=_validate_description(response["equipment"]["type"], "equipment.type", documents, diagnostics),
@@ -392,9 +392,12 @@ def _scope_key(requirement: TechnicalRequirement) -> tuple:
     )
 
 
-def _consolidate(requirements: Sequence[TechnicalRequirement]) -> list[TechnicalRequirement]:
+def _consolidate(
+    requirements: Sequence[TechnicalRequirement],
+) -> tuple[list[TechnicalRequirement], list[set[str]]]:
     """Merge equivalent requirements and their evidence."""
     equivalent: dict[tuple, TechnicalRequirement] = {}
+    memberships: dict[tuple, set[str]] = defaultdict(set)
     supported = {
         _scope_key(item) for item in requirements if not isinstance(item.value, UnknownValue)
     }
@@ -412,10 +415,10 @@ def _consolidate(requirements: Sequence[TechnicalRequirement]) -> list[Technical
             if reference not in seen:
                 seen.add(reference)
                 evidence.append(quote)
-        equivalent[key] = previous.model_copy(update={
-            "evidence": evidence, "conflict_group": previous.conflict_group or item.conflict_group,
-        })
-    return list(equivalent.values())
+        equivalent[key] = previous.model_copy(update={"evidence": evidence})
+        if item.conflict_group is not None:
+            memberships[key].add(item.conflict_group)
+    return list(equivalent.values()), [memberships[key] for key in equivalent]
 
 
 def _comparable_shape(item: TechnicalRequirement) -> tuple | None:
@@ -434,7 +437,7 @@ def _comparable_shape(item: TechnicalRequirement) -> tuple | None:
 
 
 def _mark_conflicts(
-    requirements: list[TechnicalRequirement], reported: set[str],
+    requirements: list[TechnicalRequirement], memberships: list[set[str]], reported: set[str],
     diagnostics: list[ValidationDiagnostic],
 ) -> list[TechnicalRequirement]:
     scopes: dict[tuple, list[int]] = defaultdict(list)
@@ -445,11 +448,13 @@ def _mark_conflicts(
     active: dict[int, str] = {}
     allocated: set[str] = set()
     retained: set[str] = set()
+    incomplete: set[str] = set()
     counter = 0
 
-    def assign(indices: list[int], preferred: str | None = None) -> None:
+    def assign(indices: set[int], labels: set[str]) -> None:
         nonlocal counter
-        if preferred is None or preferred in allocated:
+        preferred = min(labels - allocated, default=None)
+        if preferred is None:
             while True:
                 counter += 1
                 preferred = f"C{counter}"
@@ -458,34 +463,48 @@ def _mark_conflicts(
         allocated.add(preferred)
         active.update(dict.fromkeys(indices, preferred))
 
-    for indices in scopes.values():
+    def record_key(index: int) -> str:
+        return requirements[index].model_dump_json(exclude={"evidence", "conflict_group"})
+
+    for indices in sorted(scopes.values(), key=lambda members: min(map(record_key, members))):
         explicit: dict[str, list[int]] = defaultdict(list)
         numeric: dict[tuple, list[int]] = defaultdict(list)
         for index in indices:
             item = requirements[index]
-            if item.conflict_group is not None:
-                explicit[item.conflict_group].append(index)
+            for group in memberships[index]:
+                explicit[group].append(index)
             shape = _comparable_shape(item)
             if shape is not None and item.applicability == "applicable" and item.obligation is not None:
                 numeric[item.obligation, shape].append(index)
+        links: list[tuple[set[int], set[str]]] = []
         for group, members in explicit.items():
             definition = PARAMETERS.get(requirements[members[0]].parameter)
             quantity = definition.quantity if definition else None
             if len({_value_key(requirements[index].value, quantity) for index in members}) > 1:
-                assign(members, group)
+                links.append((set(members), {group}))
                 retained.add(group)
+            else:
+                incomplete.add(group)
         for members in numeric.values():
-            groups = {active[index] for index in members if index in active}
-            if len(members) > 1 and not groups:
-                assign(members)
-            elif groups:
-                shared = next(active[index] for index in members if index in active)
-                linked = [index for index in indices if active.get(index) in groups]
-                active.update(dict.fromkeys((*linked, *members), shared))
+            if len(members) > 1:
+                links.append((set(members), set()))
 
-    for group in sorted(reported - retained):
+        groups: list[tuple[set[int], set[str]]] = []
+        for members, labels in links:
+            separate = []
+            for existing, existing_labels in groups:
+                if members & existing:
+                    members.update(existing)
+                    labels.update(existing_labels)
+                else:
+                    separate.append((existing, existing_labels))
+            groups = [*separate, (members, labels)]
+        for members, labels in sorted(groups, key=lambda group: min(map(record_key, group[0]))):
+            assign(members, labels)
+
+    for group in sorted((reported - retained) | incomplete):
         diagnostics.append(ValidationDiagnostic(
-            "conflict_group", "No distinct validated members with comparable scope remain together", group,
+            "conflict_group", "A reported group lacks distinct validated members in a comparable scope", group,
         ))
     return [
         item if item.conflict_group == active.get(index)

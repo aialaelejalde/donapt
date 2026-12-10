@@ -8,7 +8,9 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from math import isfinite
+import logging
 import re
+from time import monotonic
 
 import pymupdf
 
@@ -22,6 +24,7 @@ from backend.technical_extraction.validation import DocumentarySource
 
 
 MINILM_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+_LOGGER = logging.getLogger(__name__)
 _CHUNK_TOKENS = 192
 _CHUNK_OVERLAP = 48
 _RANK_DEPTH = 50
@@ -79,7 +82,11 @@ def prepare_retrieval(
 
     diagnostics: list[str] = []
     original = _original_documents(documents)
-    full = _with_tables(original, documents, diagnostics)
+    started = monotonic()
+    try:
+        full = _with_tables(original, documents, diagnostics)
+    finally:
+        _LOGGER.info("Technical table reconstruction took %.3f s", monotonic() - started)
     tokens = _count(full, count_tokens)
     if tokens <= max_tokens:
         return _prepared(original, full, tokens, diagnostics)
@@ -377,11 +384,14 @@ def _run_retriever(
     documents: tuple[_Document, ...], queries: tuple[str, ...], timeout: float,
     label: str, diagnostics: list[str],
 ) -> _Rankings:
+    started = monotonic()
     try:
         # Pass only page text to the retrieval workers.
         rankings = _run_timed(worker, timeout, documents, queries)
     except (WorkerError, RetrievalError, OSError) as error:
         diagnostics.append(f"{label} failed: {error}")
         return {}
+    finally:
+        _LOGGER.info("%s took %.3f s", label, monotonic() - started)
     diagnostics.extend(f"{label} failed for {doc.identifier}" for doc in documents if doc.identifier not in rankings)
     return rankings

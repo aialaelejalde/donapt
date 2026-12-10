@@ -67,6 +67,7 @@ def extract_technical_requirements(
         _LOGGER.warning("Technical retrieval: %s", diagnostic)
 
     started = monotonic()
+    response = None
     try:
         response = run_timed(
             create_response, TECHNICAL_EXTRACTION_TIMEOUT, request(prepared.payload()), TECHNICAL_EXTRACTION_TIMEOUT,
@@ -74,22 +75,27 @@ def extract_technical_requirements(
     finally:
         _LOGGER.info("Technical generation took %.3f s; counted input tokens=%d",
                      monotonic() - started, prepared.input_tokens)
+        if response is None:
+            _LOGGER.info("Technical generation reported usage: %s", None)
 
-    usage = response.get("usage")
+    reported = response.get("usage")
     usage = {
-        key: usage[key] for key in ("input_tokens", "output_tokens")
-        if isinstance(usage, dict) and type(usage.get(key)) is int
+        key: reported[key] for key in ("input_tokens", "output_tokens")
+        if isinstance(reported, dict) and type(reported.get(key)) is int
     }
-    _LOGGER.info("Technical generation reported usage: %s", usage)
+    _LOGGER.info("Technical generation reported usage: %s", usage or None)
     if usage.get("output_tokens", -1) >= TECHNICAL_OUTPUT_TOKENS or response.get("incomplete_details"):
         raise ValueError("OpenAI returned an incomplete or output-limited technical extraction.")
     output = completed_output(response)
     if any(item["type"] == "function_call" for item in output):
         raise ValueError("Technical extraction does not allow tool calls.")
     started = monotonic()
-    result = validate_extraction(read_output_json(output), prepared.evidence, model=model)
-    _LOGGER.info("Technical validation took %.3f s; %d diagnostics",
-                 monotonic() - started, len(result.diagnostics))
+    result = None
+    try:
+        result = validate_extraction(read_output_json(output), prepared.evidence, model=model)
+    finally:
+        _LOGGER.info("Technical validation took %.3f s; diagnostics=%s",
+                     monotonic() - started, len(result.diagnostics) if result is not None else None)
     return result
 
 

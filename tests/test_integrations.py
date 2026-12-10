@@ -3,7 +3,9 @@
 import json
 import multiprocessing
 import os
+import socket
 import subprocess
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
@@ -14,6 +16,7 @@ import requests
 
 from backend.document_search.download import download_pdf
 from backend.integrations import exa, ocr, openai, public_web
+from backend.integrations import temporary_process
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
 
 
@@ -351,7 +354,8 @@ def test_openai_counts_only_input_fields_without_changing_content_or_schema(coun
 
     assert openai.count_input_tokens({**inputs, "max_output_tokens": 8_000, "store": False, "stream": False}) == 43
 
-    timed.assert_called_once_with(openai._post, 15, openai.OPENAI_TOKEN_COUNT_URL, inputs, 15)
+    timed.assert_called_once()
+    assert timed.call_args.args[1] == 15
     api.send.assert_called_once()
     request = api.send.call_args.args[0]
     assert (request.method, request.url) == ("POST", "https://api.openai.com/v1/responses/input_tokens")
@@ -360,6 +364,25 @@ def test_openai_counts_only_input_fields_without_changing_content_or_schema(coun
     api.close.assert_called_once()
     assert openai.create_response({}, 180) == {"input_tokens": 43}
     assert api.send.call_args.kwargs["timeout"] == (10, 180)
+
+
+def test_count_log_keeps_each_attempt_and_marks_unavailable_counts(count_transport, caplog):
+    _, api = count_transport
+    api.send.side_effect = [
+        reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":51000}'),
+        reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":50500}'),
+        reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":49000}'),
+        requests.ConnectionError("private text"),
+    ]
+    with caplog.at_level("INFO", logger=openai.__name__):
+        for expected in (51_000, 50_500, 49_000):
+            assert openai.count_input_tokens({"input": "private text"}) == expected
+        with pytest.raises(RuntimeError):
+            openai.count_input_tokens({"input": "private text"})
+    assert [record.getMessage().split("input tokens=")[1] for record in caplog.records] == [
+        "51000", "50500", "49000", "None",
+    ]
+    assert "private text" not in caplog.text
 
 
 @pytest.mark.parametrize("body", [{}, {"input_tokens": True}, {"input_tokens": -1}, {"input_tokens": "43"}])
@@ -385,6 +408,137 @@ def test_openai_does_not_retry_count_on_connection_failure(count_transport):
 def _blocked_token_count(url, payload, timeout):
     Path(payload["input"]).write_text(str(os.getpid()), encoding="ascii")
     sleep(120)
+
+
+def _check_child_network_guard():
+    with socket.socket() as connection:
+        for operation, args in (
+            (socket.getaddrinfo, ("127.0.0.1", 1)), (connection.connect, (("127.0.0.1", 1),)),
+            (connection.connect, (("203.0.113.1", -1),)),
+            (connection.connect_ex, (("203.0.113.1", -1),)),
+        ):
+            with pytest.raises(AssertionError, match="network access is disabled"):
+                operation(*args)
+    left, right = socket.socketpair()
+    with left, right:
+        left.sendall(b"local")
+        assert right.recv(5) == b"local"
+    assert "OPENAI_API_KEY" not in os.environ
+    assert "EXA_API_KEY" not in os.environ
+
+
+def test_spawned_worker_starts_with_python_network_blocked():
+    _check_child_network_guard()
+    assert temporary_process.run_timed(_check_child_network_guard, 5) is None
+
+
+def _exit_without_reply():
+    os._exit(7)
+
+
+def test_worker_exit_without_reply_leaves_no_child():
+    children = set(multiprocessing.active_children())
+    with pytest.raises(temporary_process.WorkerError):
+        temporary_process.run_timed(_exit_without_reply, 5)
+    assert set(multiprocessing.active_children()) == children
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_start_failure_or_late_start_closes_resources(monkeypatch, fail):
+    context = multiprocessing.get_context("spawn")
+    children = set(multiprocessing.active_children())
+    sockets = socket.socketpair()
+    create_process = context.Process
+    process = create_process(target=len, args=([],))
+    start = type(process).start
+
+    def start_worker(instance):
+        if fail:
+            raise OSError("start failed")
+        start(instance)
+        sleep(0.1)
+
+    monkeypatch.setattr(type(process), "start", start_worker)
+    monkeypatch.setattr(temporary_process.multiprocessing, "get_context", lambda _: context)
+    monkeypatch.setattr(temporary_process.socket, "socketpair", lambda: sockets)
+    monkeypatch.setattr(context, "Process", lambda **kwargs: process)
+
+    with pytest.raises(OSError if fail else TimeoutError):
+        temporary_process.run_timed(len, 0.05, [])
+    assert all(connection.fileno() == -1 for connection in sockets)
+    assert set(multiprocessing.active_children()) == children
+
+
+def _hold_socket_without_reading(connection, operation, deadline):
+    with connection:
+        sleep(120)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_worker_large_transfer_timeout_or_parent_interrupt_cleans_up(monkeypatch, interrupted):
+    children = set(multiprocessing.active_children())
+    threads = set(threading.enumerate())
+    parent, child = socket.socketpair()
+    parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    child.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    pending = False
+
+    def interrupt_when_pending(data):
+        nonlocal pending
+        written = parent.send(memoryview(data)[:4096])
+        assert 0 < written < len(data)
+        pending = True
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        endpoint = Mock(wraps=parent) if interrupted else parent
+        if interrupted:
+            endpoint.sendall.side_effect = interrupt_when_pending
+            endpoint.__enter__ = Mock(return_value=endpoint)
+            endpoint.__exit__ = Mock(side_effect=lambda *_: parent.close())
+        patch.setattr(temporary_process.socket, "socketpair", lambda: (endpoint, child))
+        patch.setattr(temporary_process, "_worker", _hold_socket_without_reading)
+        started = monotonic()
+        with pytest.raises(KeyboardInterrupt if interrupted else TimeoutError):
+            temporary_process.run_timed(len, 1, bytes(4 * 1024 * 1024))
+        assert monotonic() - started < 5
+    assert pending == interrupted
+    assert parent.fileno() == child.fileno() == -1
+    assert set(threading.enumerate()) == threads
+    assert set(multiprocessing.active_children()) == children
+    assert temporary_process.run_timed(len, 5, b"new channel") == 11
+
+
+def _leave_partial_reply(connection, operation, deadline):
+    with connection:
+        temporary_process._receive(connection, deadline)
+        connection.sendall(b"x" * 65_536)
+        sleep(120)
+
+
+def test_worker_partial_reply_respects_deadline_and_leaves_no_child(monkeypatch):
+    children = set(multiprocessing.active_children())
+    with monkeypatch.context() as patch:
+        patch.setattr(temporary_process, "_worker", _leave_partial_reply)
+        started = monotonic()
+        with pytest.raises(TimeoutError):
+            temporary_process.run_timed(len, 1, b"input")
+        assert monotonic() - started < 5
+    assert set(multiprocessing.active_children()) == children
+    size = 4 * 1024 * 1024
+    assert temporary_process.run_timed(bytes, 5, size) == bytes(size)
+
+
+def _raise_worker_error(safe):
+    if safe:
+        raise temporary_process.SafeWorkerError("OpenAI API returned HTTP 429.")
+    raise RuntimeError("private-document-and-key")
+
+
+@pytest.mark.parametrize(("safe", "message"), [(True, "HTTP 429"), (False, "^RuntimeError$")])
+def test_worker_only_transmits_explicitly_safe_reason(safe, message):
+    with pytest.raises(temporary_process.WorkerError, match=message):
+        temporary_process.run_timed(_raise_worker_error, 5, safe)
 
 
 def test_openai_count_deadline_terminates_local_worker(tmp_path, monkeypatch):

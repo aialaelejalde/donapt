@@ -22,7 +22,7 @@ HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
 
 @dataclass(frozen=True)
 class PageResponse:
-    """Hold the result URL, content or error, and media type for HTML-only requests."""
+    """Hold the result URL, HTML or PDF content, or a request error."""
 
     url: str
     html: str | None = None

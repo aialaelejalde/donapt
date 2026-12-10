@@ -11,7 +11,7 @@ from time import monotonic
 
 import requests
 
-from backend.integrations.temporary_process import WorkerError, run_timed
+from backend.integrations.temporary_process import SafeWorkerError, WorkerError, run_timed
 from backend.settings import (
     OPENAI_CONNECT_TIMEOUT,
     OPENAI_MAX_RESPONSE_BYTES,
@@ -37,17 +37,21 @@ def count_input_tokens(payload: dict) -> int:
     """Count input tokens using the OpenAI API."""
     body = {key: value for key, value in payload.items() if key not in {"store", "stream", "max_output_tokens"}}
     started = monotonic()
+    verified = None
     try:
         response = run_timed(_post, OPENAI_TOKEN_COUNT_TIMEOUT, OPENAI_TOKEN_COUNT_URL, body, OPENAI_TOKEN_COUNT_TIMEOUT)
         tokens = response.get("input_tokens")
         if type(tokens) is not int or tokens < 0:
-            raise RuntimeError("OpenAI returned an invalid input token count.")
+            raise SafeWorkerError("OpenAI returned an invalid input token count.")
+        verified = tokens
     except TimeoutError:
-        raise RuntimeError("OpenAI input token count timed out.") from None
+        raise SafeWorkerError("OpenAI input token count timed out.") from None
     except (WorkerError, OSError) as error:
-        raise RuntimeError(f"OpenAI input token count failed: {error}.") from None
+        raise SafeWorkerError("OpenAI input token count failed: " +
+                              (str(error) if isinstance(error, WorkerError) else "worker unavailable")) from None
     finally:
-        _LOGGER.info("OpenAI input token count took %.3f s", monotonic() - started)
+        _LOGGER.info("OpenAI input token count took %.3f s; input tokens=%s",
+                     monotonic() - started, verified)
     return tokens
 
 
@@ -80,38 +84,38 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
                 proxies={},
             ) as response:
                 if not 200 <= response.status_code < 300:
-                    raise RuntimeError(f"OpenAI API returned HTTP {response.status_code}.")
+                    raise SafeWorkerError(f"OpenAI API returned HTTP {response.status_code}.")
                 media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
                 if media_type != "application/json":
-                    raise RuntimeError("OpenAI returned an unexpected content type.")
+                    raise SafeWorkerError("OpenAI returned an unexpected content type.")
                 if response.headers.get("Content-Encoding", "identity").strip().lower() not in ("", "identity"):
-                    raise RuntimeError("OpenAI returned compressed content.")
+                    raise SafeWorkerError("OpenAI returned compressed content.")
                 length = response.headers.get("Content-Length")
                 if length is not None:
                     length = length.strip()
                     if not length.isascii() or not length.isdecimal():
-                        raise RuntimeError("OpenAI returned an invalid content length.")
+                        raise SafeWorkerError("OpenAI returned an invalid content length.")
                     if int(length) > OPENAI_MAX_RESPONSE_BYTES:
-                        raise RuntimeError("OpenAI response is too large.")
+                        raise SafeWorkerError("OpenAI response is too large.")
 
                 body = bytearray()
                 for chunk in response.iter_content(chunk_size=16_384):
                     if monotonic() >= deadline:
-                        raise RuntimeError("OpenAI request timed out.")
+                        raise SafeWorkerError("OpenAI request timed out.")
                     if len(body) + len(chunk) > OPENAI_MAX_RESPONSE_BYTES:
-                        raise RuntimeError("OpenAI response is too large.")
+                        raise SafeWorkerError("OpenAI response is too large.")
                     body.extend(chunk)
                 if monotonic() >= deadline:
-                    raise RuntimeError("OpenAI request timed out.")
+                    raise SafeWorkerError("OpenAI request timed out.")
 
         data = json.loads(body)
     except (requests.RequestException, OSError):
-        raise RuntimeError("OpenAI request failed.") from None
+        raise SafeWorkerError("OpenAI request failed.") from None
     except (ValueError, RecursionError):
-        raise RuntimeError("OpenAI returned an invalid response or request.") from None
+        raise SafeWorkerError("OpenAI returned an invalid response or request.") from None
 
     if not isinstance(data, dict):
-        raise RuntimeError("OpenAI returned an invalid response.")
+        raise SafeWorkerError("OpenAI returned an invalid response.")
     return data
 
 
