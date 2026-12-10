@@ -26,60 +26,34 @@ _UNITS = {
     "Hz": _Unit("frequency", "Hz"),
     "kHz": _Unit("frequency", "Hz", "1000"),
     "MHz": _Unit("frequency", "Hz", "1000000"),
-    "mW": _Unit("active_power", "W", "0.001"),
-    "W": _Unit("active_power", "W"),
-    "kW": _Unit("active_power", "W", "1000"),
-    "VA": _Unit("apparent_power", "VA"),
-    "kVA": _Unit("apparent_power", "VA", "1000"),
-    "mA": _Unit("current", "A", "0.001"),
-    "A": _Unit("current", "A"),
     "°C": _Unit("temperature", "°C"),
     "°F": _Unit("temperature", "°C", "5", "32", "9"),
     "K": _Unit("temperature", "°C", origin="273.15"),
     "%": _Unit("relative_humidity", "%"),
-    "%RH": _Unit("relative_humidity", "%"),
     "mm": _Unit("length", "m", "0.001"),
     "cm": _Unit("length", "m", "0.01"),
     "m": _Unit("length", "m"),
     "km": _Unit("length", "m", "1000"),
     "in": _Unit("length", "m", "0.0254"),
     "ft": _Unit("length", "m", "0.3048"),
-    "Pa": _Unit("pressure", "Pa"),
-    "hPa": _Unit("pressure", "Pa", "100"),
-    "kPa": _Unit("pressure", "Pa", "1000"),
-    "MPa": _Unit("pressure", "Pa", "1000000"),
-    "mbar": _Unit("pressure", "Pa", "100"),
-    "bar": _Unit("pressure", "Pa", "100000"),
-    "psi": _Unit("pressure", "Pa", "6894.757293168"),
-    "mmHg": _Unit("pressure", "Pa", "133.322387415"),
-    "g": _Unit("mass", "kg", "0.001"),
-    "kg": _Unit("mass", "kg"),
-    "lb": _Unit("mass", "kg", "0.45359237"),
-    "mL/min": _Unit("volumetric_flow", "L/min", "0.001"),
-    "L/min": _Unit("volumetric_flow", "L/min"),
-    "L/h": _Unit("volumetric_flow", "L/min", divisor="60"),
-    "m³/h": _Unit("volumetric_flow", "L/min", "1000", divisor="60"),
-    "m³/s": _Unit("volumetric_flow", "L/min", "60000"),
-    "s": _Unit("time", "s"),
-    "min": _Unit("time", "s", "60"),
-    "h": _Unit("time", "s", "3600"),
-    "days": _Unit("time", "s", "86400"),
-    "weeks": _Unit("time", "s", "604800"),
-    "months": _Unit("time", "months"),
-    "years": _Unit("time", "months", "12"),
-    "cycles": _Unit("cycles", "cycles"),
 }
 
 _ALIASES = {
     "volts": "V", "volt": "V", "vac": "V", "v ac": "V", "vdc": "V", "v dc": "V",
+    "volt ac": "V", "volts ac": "V", "volt dc": "V", "volts dc": "V",
     "celsius": "°C", "degrees c": "°C", "fahrenheit": "°F", "degrees f": "°F",
-    "° c": "°C", "° f": "°F", "% rh": "%RH", "%rh": "%RH",
-    "litres/min": "L/min", "liters/min": "L/min", "litre/min": "L/min", "liter/min": "L/min",
-    "ml/min": "mL/min", "l/min": "L/min", "l/h": "L/h", "m3/h": "m³/h", "m3/s": "m³/s",
-    "seconds": "s", "second": "s", "sec": "s",
-    "minutes": "min", "minute": "min", "mins": "min",
-    "hour": "h", "hours": "h", "hr": "h", "hrs": "h",
-    "day": "days", "week": "weeks", "month": "months", "year": "years", "cycle": "cycles",
+    "° c": "°C", "° f": "°F", "% rh": "%", "%rh": "%",
+    "percent": "%", "per cent": "%", "percentage": "%", "percent rh": "%",
+    "percent relative humidity": "%", "% relative humidity": "%",
+    "degree celsius": "°C", "degrees celsius": "°C",
+    "degree fahrenheit": "°F", "degrees fahrenheit": "°F", "kelvin": "K",
+    "millivolt": "mV", "millivolts": "mV", "kilovolt": "kV", "kilovolts": "kV",
+    "hertz": "Hz", "kilohertz": "kHz", "megahertz": "MHz",
+    "millimeter": "mm", "millimeters": "mm", "millimetre": "mm", "millimetres": "mm",
+    "centimeter": "cm", "centimeters": "cm", "centimetre": "cm", "centimetres": "cm",
+    "meter": "m", "meters": "m", "metre": "m", "metres": "m",
+    "kilometer": "km", "kilometers": "km", "kilometre": "km", "kilometres": "km",
+    "inch": "in", "inches": "in", "foot": "ft", "feet": "ft",
 }
 
 
@@ -91,13 +65,16 @@ class NormalizedMeasurement(NamedTuple):
     quantity: Quantity
 
 
-def recognize_unit(unit: str | None, *, quantity: Quantity | None = None) -> str:
-    """Recognize a source unit and reject incompatible quantities."""
-    if unit is None:
-        if quantity == "cycles":
-            return "cycles"
-        raise ValueError("A documentary unit is required")
+def is_humidity_point_unit(unit: str) -> bool:
+    """Identify absolute humidity deviation units."""
+    return " ".join(unit.casefold().split()) in {
+        "% rh", "%rh", "percent rh", "% relative humidity", "percent relative humidity",
+        "percentage point", "percentage points",
+    }
 
+
+def recognize_unit(unit: str, *, quantity: Quantity | None = None) -> str:
+    """Recognize a source unit and reject incompatible quantities."""
     spelling = " ".join(unit.split())
     canonical = spelling if spelling in _UNITS else _ALIASES.get(spelling.casefold())
     if canonical is None:
@@ -109,11 +86,12 @@ def recognize_unit(unit: str | None, *, quantity: Quantity | None = None) -> str
 
 def normalize_measurement(
     value: int | float | Decimal,
-    unit: str | None,
+    unit: str,
     *,
     quantity: Quantity | None = None,
+    deviation: bool = False,
 ) -> NormalizedMeasurement:
-    """Convert a measurement to its reference unit."""
+    """Convert a measurement or deviation to its reference unit."""
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         raise ValueError("Expected a real number")
     number = Decimal(str(value))
@@ -121,6 +99,8 @@ def normalize_measurement(
         raise ValueError("Expected a finite number")
 
     definition = _UNITS[recognize_unit(unit, quantity=quantity)]
-    normalized = (number - Decimal(definition.origin)) * Decimal(definition.scale)
+    if not deviation:
+        number -= Decimal(definition.origin)
+    normalized = number * Decimal(definition.scale)
     normalized /= Decimal(definition.divisor)
     return NormalizedMeasurement(normalized, definition.reference, definition.quantity)

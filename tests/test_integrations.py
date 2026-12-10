@@ -3,6 +3,7 @@
 import json
 import multiprocessing
 import os
+import pickle
 import socket
 import subprocess
 import threading
@@ -485,6 +486,9 @@ def test_worker_large_transfer_timeout_or_parent_interrupt_cleans_up(monkeypatch
 
     def interrupt_when_pending(data):
         nonlocal pending
+        if len(data) == temporary_process._LENGTH_BYTES:
+            parent.sendall(data)
+            return
         written = parent.send(memoryview(data)[:4096])
         assert 0 < written < len(data)
         pending = True
@@ -512,6 +516,7 @@ def test_worker_large_transfer_timeout_or_parent_interrupt_cleans_up(monkeypatch
 def _leave_partial_reply(connection, operation, deadline):
     with connection:
         temporary_process._receive(connection, deadline)
+        connection.sendall((131_072).to_bytes(temporary_process._LENGTH_BYTES, "big"))
         connection.sendall(b"x" * 65_536)
         sleep(120)
 
@@ -529,6 +534,30 @@ def test_worker_partial_reply_respects_deadline_and_leaves_no_child(monkeypatch)
     assert temporary_process.run_timed(bytes, 5, size) == bytes(size)
 
 
+@pytest.mark.parametrize("data", [b"\x00", (10).to_bytes(8, "big") + b"short"])
+def test_worker_rejects_closed_channel_with_truncated_message(data):
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(data)
+        writer.close()
+        with pytest.raises(EOFError):
+            temporary_process._receive(reader, monotonic() + 5)
+
+
+def _delayed_reply(delay, size):
+    sleep(delay)
+    return bytes(size)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows loopback TCP half-close regression")
+def test_worker_returns_large_reply_after_windows_half_close_limit():
+    children = set(multiprocessing.active_children())
+    size = 1024 * 1024
+    result = temporary_process.run_timed(_delayed_reply, 180, 125, size)
+    assert result == bytes(size)
+    assert set(multiprocessing.active_children()) == children
+
+
 def _raise_worker_error(safe):
     if safe:
         raise temporary_process.SafeWorkerError("OpenAI API returned HTTP 429.")
@@ -539,6 +568,50 @@ def _raise_worker_error(safe):
 def test_worker_only_transmits_explicitly_safe_reason(safe, message):
     with pytest.raises(temporary_process.WorkerError, match=message):
         temporary_process.run_timed(_raise_worker_error, 5, safe)
+
+
+@pytest.mark.parametrize(("function", "phase", "error_type"), [
+    ("_send", "send", OSError),
+    ("_receive", "receive", OSError),
+    ("_decode", "deserialize", pickle.UnpicklingError),
+])
+def test_parent_logs_sanitized_channel_failure(monkeypatch, caplog, function, phase, error_type):
+    children = set(multiprocessing.active_children())
+    failure = Mock(side_effect=error_type("private-document-and-key"))
+    monkeypatch.setattr(temporary_process, function, failure)
+    with pytest.raises(temporary_process.WorkerError, match="^worker exited without a result$"):
+        temporary_process.run_timed(len, 5, b"private-document-and-key")
+
+    assert f"phase={phase} error={error_type.__name__} exitcode=" in caplog.text
+    assert "private-document-and-key" not in caplog.text
+    failure.assert_called_once()
+    assert set(multiprocessing.active_children()) == children
+
+
+def _reply_before_unsuccessful_exit(connection, operation, deadline):
+    with connection:
+        temporary_process._receive(connection, deadline)
+        temporary_process._send(connection, (True, 1), deadline)
+    raise SystemExit(7)
+
+
+def test_parent_logs_natural_exit_code_after_reply(monkeypatch, caplog):
+    monkeypatch.setattr(temporary_process, "_worker", _reply_before_unsuccessful_exit)
+    with pytest.raises(temporary_process.WorkerError, match="^worker exited without a result$"):
+        temporary_process.run_timed(len, 5, b"data")
+    assert "exitcode=7" in caplog.text
+
+
+def test_worker_logs_sanitized_reply_send_failure(monkeypatch, caplog):
+    monkeypatch.setattr(temporary_process, "_receive", Mock(return_value=bytearray(pickle.dumps((b"data",)))))
+    monkeypatch.setattr(temporary_process, "_send", Mock(side_effect=OSError("private-document-and-key")))
+
+    connection, peer = socket.socketpair()
+    with connection, peer:
+        temporary_process._worker(connection, len, monotonic() + 5)
+
+    assert "phase=send error=OSError" in caplog.text
+    assert "private-document-and-key" not in caplog.text
 
 
 def test_openai_count_deadline_terminates_local_worker(tmp_path, monkeypatch):

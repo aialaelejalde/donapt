@@ -3,18 +3,16 @@ specifications extracted by the language model.
 """
 
 
-import re
 from typing import Annotated, Literal, Self
 
 from pydantic import (
-    AfterValidator, BaseModel, ConfigDict, FiniteFloat, PositiveInt, StrictInt, model_validator,
+    AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, StrictInt, model_validator,
 )
 
-from backend.technical_extraction.catalogue import (
-    CONDITION_PARAMETERS, PARAMETERS, Category,
-)
+from backend.technical_extraction.catalogue import PARAMETERS, Category
 
 Number = StrictInt | FiniteFloat
+NonnegativeNumber = Annotated[StrictInt, Field(ge=0)] | Annotated[FiniteFloat, Field(ge=0)]
 
 
 def _nonblank(value: str) -> str:
@@ -77,10 +75,10 @@ class DocumentSource(_Record):
 
 
 class NumericValue(_Record):
-    """A number and its documentary unit, or null for a unitless count."""
+    """A number and its original documentary unit."""
 
     value: Number
-    unit: Nonblank | None
+    unit: Nonblank
 
 
 class NumericBound(NumericValue):
@@ -89,20 +87,20 @@ class NumericBound(NumericValue):
     inclusive: bool
 
 
-class ChoiceValue(_Record):
-    """A documented option from a parameter's permitted choices."""
+class Tolerance(_Record):
 
-    type: Literal["choice"]
-    value: Nonblank
-
-
-class UnknownValue(_Record):
-    """An applicable essential parameter without sufficient information."""
-
-    type: Literal["unknown"]
+    lower: NonnegativeNumber
+    upper: NonnegativeNumber
+    unit: Nonblank
 
 
-class NumericSpecification(NumericValue):
+class TolerancedValue(NumericValue):
+    """A documented number with an optional individual tolerance."""
+
+    tolerance: Tolerance | None = None
+
+
+class NumericSpecification(TolerancedValue):
     """One tagged numerical value."""
 
     type: Literal["numeric"]
@@ -114,6 +112,7 @@ class RangeValue(_Record):
     type: Literal["range"]
     min: NumericBound | None
     max: NumericBound | None
+    tolerance: Tolerance | None = None
 
     @model_validator(mode="after")
     def require_bound(self) -> Self:
@@ -126,7 +125,7 @@ class SetValue(_Record):
     """Discrete documented values, not a continuous range."""
 
     type: Literal["set"]
-    values: list[NumericValue]
+    values: list[TolerancedValue]
 
     @model_validator(mode="after")
     def require_values(self) -> Self:
@@ -135,14 +134,7 @@ class SetValue(_Record):
         return self
 
 
-class TextValue(_Record):
-    """A concise non-numerical specification."""
-
-    type: Literal["text"]
-    value: Nonblank
-
-
-Value = ChoiceValue | UnknownValue | NumericSpecification | RangeValue | SetValue | TextValue
+Value = Nonblank | NumericSpecification | RangeValue | SetValue
 
 
 def numeric_items(value: Value) -> tuple[NumericValue, ...]:
@@ -155,33 +147,6 @@ def numeric_items(value: Value) -> tuple[NumericValue, ...]:
     return ()
 
 
-class StructuredCondition(_Record):
-    """Define a condition using a parameter from the catalogue."""
-
-    type: Literal["structured"]
-    parameter: Nonblank
-    value: ChoiceValue | NumericSpecification | RangeValue | SetValue
-
-    @model_validator(mode="after")
-    def check_parameter(self) -> Self:
-        """Validate the parameter and its value against the catalogue."""
-        definition = CONDITION_PARAMETERS.get(self.parameter)
-        if definition is None or self.value.type not in definition.allowed_types:
-            raise ValueError("Unsupported structured condition or value form")
-        if isinstance(self.value, ChoiceValue) and self.value.value not in definition.choices:
-            raise ValueError("Unsupported structured condition choice")
-        if any(item.unit is None for item in numeric_items(self.value)):
-            raise ValueError("Numerical conditions require a unit")
-        return self
-
-
-class TextCondition(_Record):
-    """A condition that cannot be represented by an approved predicate."""
-
-    type: Literal["text"]
-    value: Nonblank
-
-
 class TechnicalRequirement(_Record):
     """Represent an extracted technical requirement."""
 
@@ -191,9 +156,8 @@ class TechnicalRequirement(_Record):
     obligation: Literal["required", "recommended", "informative"] | None
     applicability: Literal["applicable", "uncertain"]
     models: list[Nonblank]
-    component: Nonblank | None
     subject: Nonblank | None
-    conditions: list[StructuredCondition | TextCondition]
+    conditions: list[Nonblank]
     alternative_group: Nonblank | None
     alternative_option: Nonblank | None
     conflict_group: Nonblank | None
@@ -202,31 +166,30 @@ class TechnicalRequirement(_Record):
     @model_validator(mode="after")
     def validate_requirement(self) -> Self:
         """Validate the structure and consistency of the requirement."""
-        if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", self.parameter):
-            raise ValueError("Expected a descriptive snake_case parameter identifier")
-
         definition = PARAMETERS.get(self.parameter)
-        if definition is not None:
-            if self.category != definition.category or self.value.type not in definition.allowed_types:
-                raise ValueError("Category or value form does not match the catalogue")
-            if isinstance(self.value, ChoiceValue) and self.value.value not in definition.choices:
-                raise ValueError("Choice does not match the catalogue")
+        if definition is not None and self.category != definition.category:
+            raise ValueError("Category does not match the essential parameter")
+
+        if self.value != "unknown":
+            if isinstance(self.value, str):
+                if definition is not None and (
+                    definition.quantity is not None or (definition.choices and self.value not in definition.choices)
+                ):
+                    raise ValueError("String value does not match the essential parameter")
+            elif definition is None or definition.quantity is None:
+                raise ValueError("Structured numerical values require an essential numerical parameter")
 
         if (self.alternative_group is None) != (self.alternative_option is None):
             raise ValueError("Alternative group and option must be supplied together")
 
-        if isinstance(self.value, UnknownValue):
-            if definition is None or not definition.essential or self.obligation is not None:
+        if self.value == "unknown":
+            if definition is None or self.obligation is not None:
                 raise ValueError("Unknown is reserved for essential parameters without an obligation")
             if self.evidence:
                 raise ValueError("An unknown requirement cannot contain evidence")
         elif not self.evidence:
             raise ValueError("A documented requirement requires evidence")
 
-        if (definition is None or definition.quantity != "cycles") and any(
-            item.unit is None for item in numeric_items(self.value)
-        ):
-            raise ValueError("Only a documented cycle count may omit its unit")
         return self
 
 
@@ -240,4 +203,9 @@ class TechnicalExtractionResult(_Record):
 
 def structured_output_schema() -> dict:
     """Generate the JSON schema for structured output."""
-    return TechnicalExtractionResult.model_json_schema(mode="validation")
+    schema = TechnicalExtractionResult.model_json_schema(mode="validation")
+    for name in ("NumericSpecification", "RangeValue", "TolerancedValue"):
+        definition = schema["$defs"][name]
+        definition["properties"]["tolerance"].pop("default", None)
+        definition["required"].append("tolerance")
+    return schema

@@ -29,7 +29,7 @@ from backend.legal_review.interpreter import (
     interpret_web_review,
 )
 from backend.technical_extraction.extraction import extract_technical_requirements
-from backend.technical_extraction.validation import ValidatedExtraction
+from backend.technical_extraction.validation import UnusableExtractionError, ValidatedExtraction, ValidationDiagnostic
 
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
@@ -50,6 +50,7 @@ class AssessmentWorkflow:
         self.extraction_status: Literal["pending", "skipped", "completed", "technical_error"] = "pending"
         self.extraction_result: ValidatedExtraction | None = None
         self.extraction_error: str | None = None
+        self.extraction_diagnostics: tuple[ValidationDiagnostic, ...] = ()
         self.complete = False
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
@@ -121,6 +122,8 @@ class AssessmentWorkflow:
             )
         except (ValueError, RuntimeError, OSError) as error:
             self.extraction_error = str(error)
+            if isinstance(error, UnusableExtractionError):
+                self.extraction_diagnostics = error.diagnostics
             self.extraction_status = "technical_error"
             _LOGGER.warning("Technical extraction failed: %s", error)
         else:

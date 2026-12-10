@@ -8,17 +8,20 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cache
 import re
 
 from pydantic import ValidationError
 
-from backend.technical_extraction.catalogue import CONDITION_PARAMETERS, PARAMETERS, Quantity
+from backend.technical_extraction.catalogue import PARAMETERS, Quantity
 from backend.technical_extraction.schema import (
-    ChoiceValue, DescriptiveValue, DocumentSource, EquipmentOverview, Evidence, NumericBound,
-    NumericSpecification, NumericValue, RangeValue, SetValue, StructuredCondition,
-    TechnicalRequirement, TextCondition, UnknownValue, Value, numeric_items,
+    DescriptiveValue, DocumentSource, EquipmentOverview, Evidence,
+    NumericSpecification, NumericValue, RangeValue, SetValue,
+    TechnicalRequirement, Tolerance, TolerancedValue, Value, numeric_items,
 )
-from backend.technical_extraction.units import NormalizedMeasurement, normalize_measurement, recognize_unit
+from backend.technical_extraction.units import (
+    NormalizedMeasurement, is_humidity_point_unit, normalize_measurement, recognize_unit,
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,15 @@ class ValidatedExtraction:
     requirements: tuple[TechnicalRequirement, ...]
     incomplete_options: frozenset[tuple[str, str]]
     diagnostics: tuple[ValidationDiagnostic, ...]
+    retrieval_diagnostics: tuple[str, ...] = ()
+
+
+class UnusableExtractionError(ValueError):
+    """Raised when all extracted technical requirements fail validation."""
+
+    def __init__(self, diagnostics: Sequence[ValidationDiagnostic]):
+        super().__init__("All proposed technical requirements were rejected")
+        self.diagnostics = tuple(diagnostics)
 
 
 def validate_extraction(
@@ -78,7 +90,8 @@ def validate_extraction(
     accepted: list[TechnicalRequirement] = []
     incomplete: set[tuple[str, str]] = set()
     options: dict[str, set[str]] = defaultdict(set)
-    reported_conflicts: set[str] = set()
+    reported_conflicts: dict[str, list[dict]] = defaultdict(list)
+    validated_count = 0
     for index, raw in enumerate(response["requirements"]):
         option = _raw_option(raw)
         if option:
@@ -86,45 +99,39 @@ def validate_extraction(
         if isinstance(raw, dict):
             group = raw.get("conflict_group")
             if isinstance(group, str) and group.strip():
-                reported_conflicts.add(group)
+                reported_conflicts[group].append(raw)
         requirement = None
-        scope_checked = False
         try:
             requirement = TechnicalRequirement.model_validate(raw)
-            numerical_conditions = [
-                condition for condition in requirement.conditions if isinstance(condition, StructuredCondition)
-            ]
-            scope_checked = not numerical_conditions
-            quotes = _check_evidence(requirement.evidence, documents)
-            for condition in numerical_conditions:
-                _check_value(condition.value, CONDITION_PARAMETERS[condition.parameter].quantity, quotes)
-            scope_checked = True
+            _check_evidence(requirement.evidence, documents)
             definition = PARAMETERS.get(requirement.parameter)
-            _check_value(requirement.value, definition.quantity if definition else None, quotes)
+            requirement.value = _validate_value(requirement.value, definition.quantity if definition else None)
         except (ValueError, ArithmeticError) as error:
             diagnostics.append(ValidationDiagnostic(f"requirements[{index}]", _reason(error), raw))
             if option:
                 incomplete.add(option)
-            elif scope_checked and requirement is not None and requirement.applicability == "applicable":
+            elif requirement is not None and requirement.applicability == "applicable":
                 definition = PARAMETERS.get(requirement.parameter)
-                if definition and definition.essential:
+                if definition is not None:
                     accepted.append(requirement.model_copy(update={
-                        "value": UnknownValue(type="unknown"), "obligation": None,
+                        "value": "unknown", "obligation": None,
                         "conflict_group": None, "evidence": [],
                     }))
         else:
             accepted.append(requirement)
-            if option and (
-                requirement.applicability == "uncertain" or isinstance(requirement.value, UnknownValue)
-            ):
-                incomplete.add(option)
+            validated_count += 1
 
     for group, members in options.items():
         if len(members) == 1:
             incomplete.update((group, member) for member in members)
 
-    requirements, memberships = _consolidate(accepted)
-    requirements = _mark_conflicts(requirements, memberships, reported_conflicts, diagnostics)
+    requirements = _consolidate(_validate_conflicts(accepted, reported_conflicts, diagnostics))
+    for requirement in requirements:
+        group, option = requirement.alternative_group, requirement.alternative_option
+        if group is not None and option is not None and (
+            requirement.applicability == "uncertain" or requirement.value == "unknown"
+        ):
+            incomplete.add((group, option))
     requirements = _complete_essentials(requirements)
     equipment = EquipmentOverview(
         type=_validate_description(response["equipment"]["type"], "equipment.type", documents, diagnostics),
@@ -133,6 +140,8 @@ def validate_extraction(
         ),
     )
     sources = _validate_sources(response["sources"], documents, model, diagnostics)
+    if response["requirements"] and not validated_count:
+        raise UnusableExtractionError(diagnostics)
     return ValidatedExtraction(equipment, sources, tuple(requirements), frozenset(incomplete), tuple(diagnostics))
 
 
@@ -177,120 +186,56 @@ def _check_evidence(
     return tuple(item.quote for item in evidence)
 
 
-# Match complete numbers without splitting decimal or thousands separators.
-_NUMBER = re.compile(r"(?<![\w.,])[+\-−]?\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)*(?![\d]|[.,]\d)")
-_UNIT_TOKEN = re.compile(r"[ \t]*[%°A-Za-z][%°A-Za-z³3]*(?:[ \t]*/[ \t]*[A-Za-z]+)?")
-_BOUND = re.compile(
-    r"(?:<=|>=|[<>≤≥]|\b(?:less than(?: or equal to)?|greater than(?: or equal to)?|"
-    r"below|above|up to|at most|at least|no more than|no less than|"
-    r"maximum(?: of)?|minimum(?: of)?))\s*$", re.IGNORECASE,
-)
-_EXCLUSIVE = {"<", ">", "less than", "greater than", "below", "above"}
-_LOWER = {
-    ">", ">=", "≥", "greater than", "greater than or equal to",
-    "above", "at least", "no less than", "minimum", "minimum of",
-}
-
-
-def _source_number(raw: str) -> Decimal | None:
-    """Parse only notation with one defensible numerical interpretation."""
-    raw = raw.replace("−", "-")
-    if " " in raw or "\u00a0" in raw or "\u202f" in raw:
-        if raw.count(",") + raw.count(".") > 1:
-            return None
-        return Decimal(re.sub(r"[ \u00a0\u202f]", "", raw).replace(",", "."))
-    if "," in raw and "." in raw:
-        decimal = "," if raw.rfind(",") > raw.rfind(".") else "."
-        grouping = "." if decimal == "," else ","
-        integer, fraction = raw.rsplit(decimal, 1)
-        if not re.fullmatch(rf"[+-]?\d{{1,3}}(?:{re.escape(grouping)}\d{{3}})+", integer):
-            return None
-        return Decimal(integer.replace(grouping, "") + "." + fraction)
-    separator = "," if "," in raw else "."
-    if raw.count(separator) > 1:
-        if not re.fullmatch(rf"[+-]?\d{{1,3}}(?:{re.escape(separator)}\d{{3}})+", raw):
-            return None
-        return Decimal(raw.replace(separator, ""))
-    if separator in raw:
-        integer, fraction = raw.split(separator)
-        if 1 <= len(integer.lstrip("+-")) <= 3 and int(integer) != 0 and len(fraction) == 3:
-            return None  # It could be a decimal or a thousands separator.
-    return Decimal(raw.replace(",", "."))
-
-
 def _current_form(unit: str) -> str:
-    return {"vac": "AC", "vdc": "DC"}.get("".join(unit.casefold().split()), "")
+    form = re.fullmatch(r"(?:v|volts?)\s*(ac|dc)", unit.casefold().strip())
+    return form[1].upper() if form else ""
 
 
-def _read_unit(text: str, offset: int) -> tuple[str, str] | None:
-    """Identify the unit immediately following a numerical value."""
-    result = None
-    end = offset
-    for _ in range(3):
-        part = _UNIT_TOKEN.match(text, end)
-        if part is None:
-            break
-        end = part.end()
-        raw = text[offset:end].strip()
-        try:
-            unit = recognize_unit(raw)
-        except ValueError:
-            continue
-        if not re.match(r"[\w°%/]|\s*\(\s*(?:g|a|gauge|absolute)\s*\)", text[end:], re.IGNORECASE):
-            result = unit, _current_form(raw)
-    return result
-
-
-def _source_measurements(quote: str, kind: str) -> list[tuple[Decimal, tuple[str, str] | None, str]]:
-    """Extract numerical values and their associated units from a quote."""
-    matches = list(_NUMBER.finditer(quote))
-    measures = []
-    trailing_unit = None
-    for index in reversed(range(len(matches))):
-        match = matches[index]
-        unit = _read_unit(quote, match.end())
-        if unit is None and trailing_unit is not None and index + 1 < len(matches):
-            connector = quote[match.end():matches[index + 1].start()].strip()
-            if (
-                (kind == "range" and connector.casefold() in {"-", "–", "—", "to"})
-                or (kind == "set" and connector.casefold() in {"/", ",", ";", "or", "and"})
-            ):
-                unit = trailing_unit
-        trailing_unit = unit
-        number = _source_number(match.group())
-        if number is not None:
-            cue = _BOUND.search(quote[:match.start()])
-            measures.append((number, unit, _literal(cue.group()).casefold() if cue else ""))
-    return measures
-
-
-def _check_value(value: Value, quantity: Quantity | None, quotes: Sequence[str]) -> None:
+def _validate_value(value: Value, quantity: Quantity | None) -> Value:
+    """Check numerical consistency and normalize inclusive point ranges."""
     items = numeric_items(value)
     if not items:
-        return
+        return value
     normalized = [normalize_measurement(item.value, item.unit, quantity=quantity) for item in items]
     if len({(item.quantity, item.unit) for item in normalized}) != 1:
         raise ValueError("Numerical values use incompatible dimensions or units")
-    if isinstance(value, RangeValue) and len(normalized) == 2 and normalized[0].value > normalized[1].value:
-        raise ValueError("Range minimum exceeds maximum after conversion")
+    for item, measurement in zip(items, normalized, strict=True):
+        tolerance = value.tolerance if isinstance(value, RangeValue) else (
+            item.tolerance if isinstance(item, TolerancedValue) else None
+        )
+        _check_tolerance(tolerance, measurement)
+    if isinstance(value, RangeValue) and value.min is not None and value.max is not None:
+        lower, upper = normalized
+        current_types = {_current_form(item.unit) for item in items}
+        if current_types == {"AC", "DC"}:
+            raise ValueError("Range bounds specify incompatible AC and DC units")
+        if lower.value > upper.value:
+            raise ValueError("Range minimum exceeds maximum after conversion")
+        if lower == upper and not (value.min.inclusive and value.max.inclusive):
+            raise ValueError("Range with equal bounds excludes its only value")
+        if (lower == upper and value.min.inclusive and value.max.inclusive
+                and len(current_types) == 1):
+            return NumericSpecification(type="numeric", value=value.min.value, unit=value.min.unit,
+                                        tolerance=value.tolerance)
+    if isinstance(value, SetValue) and len(value.values) == 1:
+        member = value.values[0]
+        return NumericSpecification(type="numeric", value=member.value, unit=member.unit,
+                                    tolerance=member.tolerance)
+    return value
 
-    measurements = [item for quote in quotes for item in _source_measurements(quote, value.type)]
-    for item in items:
-        source_unit = recognize_unit(item.unit, quantity=quantity)
-        current = _current_form(item.unit or "")
-        if not any(
-            number == Decimal(str(item.value))
-            and (
-                (unit is None and item.unit is None)
-                or (unit is not None and unit[0] == source_unit and (not current or current == unit[1]))
-            )
-            and (
-                not isinstance(item, NumericBound) or not cue
-                or ((cue not in _EXCLUSIVE) == item.inclusive and (cue in _LOWER) == (item is value.min))
-            )
-            for number, unit, cue in measurements
-        ):
-            raise ValueError(f"Evidence does not support the stated value and unit: {item.value} {item.unit or ''}".rstrip())
+
+def _check_tolerance(tolerance: Tolerance | None, measurement: NormalizedMeasurement) -> None:
+    if tolerance is None:
+        return
+    if is_humidity_point_unit(tolerance.unit):
+        if measurement.quantity != "relative_humidity":
+            raise ValueError("Humidity-point tolerance requires a humidity measurement")
+    elif recognize_unit(tolerance.unit) != "%":
+        deviation = normalize_measurement(
+            tolerance.lower, tolerance.unit, quantity=measurement.quantity, deviation=True,
+        )
+        if deviation.unit != measurement.unit:
+            raise ValueError("Tolerance uses an incompatible absolute unit")
 
 
 def _validate_description(
@@ -317,6 +262,39 @@ def _contains_words(text: str, words: str) -> bool:
     return bool(words) and f" {words} " in f" {text} "
 
 
+def _title_supported(title: str, quotes: Sequence[str]) -> bool:
+    words = _title_words(title)
+    if not words:
+        return False
+    def unspace(match: re.Match[str]) -> str:
+        letters = "".join(match[0].casefold().split())
+        part = re.search(r"(?<!\w)" + " *".join(map(re.escape, letters)) + r"(?!\w)", words)
+        return part[0] if part else match[0]
+
+    phrases = tuple(dict.fromkeys(filter(None, (
+        _title_words(re.sub(r"(?<!\w)(?:[^\W\d_][^\S\r\n]+){2,}[^\W\d_](?!\w)", unspace, quote))
+        for quote in quotes
+    ))))
+    if any(_contains_words(phrase, words) for phrase in phrases):
+        return True
+
+    @cache
+    def cover(rest: str, unused: frozenset[str]) -> bool:
+        if not rest:
+            return True
+        tokens = rest.split()
+        for phrase in unused:
+            for size in range(len(tokens), 0, -1):
+                part = " ".join(tokens[:size])
+                if (part == phrase or (size > 1 and _contains_words(phrase, part))) and cover(
+                    " ".join(tokens[size:]), unused - {phrase},
+                ):
+                    return True
+        return False
+
+    return cover(words, frozenset(phrases))
+
+
 def _validate_sources(
     records: Sequence[object], documents: Mapping[str, DocumentarySource], model: str,
     diagnostics: list[ValidationDiagnostic],
@@ -334,7 +312,7 @@ def _validate_sources(
             if source.title_type == "original":
                 if any(item.page != 1 for item in source.evidence):
                     raise ValueError("Original titles require cover evidence")
-                if not _contains_words(_title_words(" ".join(quotes)), _title_words(source.title)):
+                if not _title_supported(source.title, quotes):
                     raise ValueError("Original title is not supported by the cover quotations")
             elif source.title not in {model, fallback}:
                 prefix = f"{model} — "
@@ -360,53 +338,59 @@ def _validate_sources(
 def _value_key(value: Value, quantity: Quantity | None) -> tuple:
     """Represent values in a common format for comparison."""
     def measurement(item: NumericValue) -> tuple[NormalizedMeasurement, str]:
-        return normalize_measurement(item.value, item.unit, quantity=quantity), _current_form(item.unit or "")
+        return normalize_measurement(item.value, item.unit, quantity=quantity), _current_form(item.unit)
+
+    def tolerance_key(tolerance: Tolerance | None) -> tuple | None:
+        if tolerance is None:
+            return None
+        if is_humidity_point_unit(tolerance.unit):
+            return "humidity_points", Decimal(str(tolerance.lower)), Decimal(str(tolerance.upper))
+        if recognize_unit(tolerance.unit) == "%":
+            return "percent", Decimal(str(tolerance.lower)), Decimal(str(tolerance.upper))
+        return tuple(
+            normalize_measurement(amount, tolerance.unit, quantity=quantity, deviation=True)
+            for amount in (tolerance.lower, tolerance.upper)
+        )
 
     if isinstance(value, NumericSpecification):
-        return value.type, measurement(value)
+        return value.type, measurement(value), tolerance_key(value.tolerance)
     if isinstance(value, RangeValue):
-        return value.type, *(
+        return value.type, tolerance_key(value.tolerance), *(
             (measurement(item), item.inclusive) if item else None for item in (value.min, value.max)
         )
     if isinstance(value, SetValue):
-        return value.type, frozenset(measurement(item) for item in value.values)
-    if isinstance(value, UnknownValue):
-        return (value.type,)
-    return value.type, _literal(value.value)
+        return value.type, frozenset((measurement(item), tolerance_key(item.tolerance)) for item in value.values)
+    if value == "unknown":
+        return ("unknown",)
+    return "string", _literal(value)
 
 
 def _scope_key(requirement: TechnicalRequirement) -> tuple:
     """Identify requirements with the same scope of applicability."""
-    conditions = frozenset(
-        (condition.type, _literal(condition.value)) if isinstance(condition, TextCondition) else
-        (condition.type, condition.parameter, _value_key(
-            condition.value, CONDITION_PARAMETERS[condition.parameter].quantity,
-        ))
-        for condition in requirement.conditions
-    )
+    conditions = frozenset(map(_literal, requirement.conditions))
     return (
         requirement.category, requirement.parameter, requirement.applicability,
         frozenset(_literal(model) for model in requirement.models),
-        _literal(requirement.component or ""), _literal(requirement.subject or ""), conditions,
+        _literal(requirement.subject or ""), conditions,
         requirement.alternative_group, requirement.alternative_option,
     )
 
 
 def _consolidate(
     requirements: Sequence[TechnicalRequirement],
-) -> tuple[list[TechnicalRequirement], list[set[str]]]:
+) -> list[TechnicalRequirement]:
     """Merge equivalent requirements and their evidence."""
     equivalent: dict[tuple, TechnicalRequirement] = {}
-    memberships: dict[tuple, set[str]] = defaultdict(set)
     supported = {
-        _scope_key(item) for item in requirements if not isinstance(item.value, UnknownValue)
+        _scope_key(item) for item in requirements if item.value != "unknown"
     }
     for item in requirements:
         scope = _scope_key(item)
-        if isinstance(item.value, UnknownValue) and scope in supported:
+        if item.value == "unknown" and scope in supported:
             continue
         definition = PARAMETERS.get(item.parameter)
-        key = scope, item.obligation, _value_key(item.value, definition.quantity if definition else None)
+        key = (scope, item.obligation, item.conflict_group,
+               _value_key(item.value, definition.quantity if definition else None))
         previous = equivalent.get(key, item)
         seen = set()
         evidence = []
@@ -416,116 +400,52 @@ def _consolidate(
                 seen.add(reference)
                 evidence.append(quote)
         equivalent[key] = previous.model_copy(update={"evidence": evidence})
-        if item.conflict_group is not None:
-            memberships[key].add(item.conflict_group)
-    return list(equivalent.values()), [memberships[key] for key in equivalent]
+    return list(equivalent.values())
 
 
-def _comparable_shape(item: TechnicalRequirement) -> tuple | None:
-    """Identify the characteristics needed to compare numerical requirements."""
-    values = numeric_items(item.value)
-    if not values:
-        return None
-    definition = PARAMETERS.get(item.parameter)
-    reference = normalize_measurement(values[0].value, values[0].unit,
-                                      quantity=definition.quantity if definition else None)
-    return (
-        item.value.type, reference.quantity, reference.unit,
-        frozenset(_current_form(value.unit or "") for value in values),
-        None if not isinstance(item.value, RangeValue) else (item.value.min is not None, item.value.max is not None),
-    )
-
-
-def _mark_conflicts(
-    requirements: list[TechnicalRequirement], memberships: list[set[str]], reported: set[str],
+def _validate_conflicts(
+    requirements: list[TechnicalRequirement], reported: Mapping[str, Sequence[dict]],
     diagnostics: list[ValidationDiagnostic],
 ) -> list[TechnicalRequirement]:
-    scopes: dict[tuple, list[int]] = defaultdict(list)
-    for index, item in enumerate(requirements):
-        if not isinstance(item.value, UnknownValue):
-            scopes[_scope_key(item)].append(index)
+    """Check conflict groups and remove those without distinct, comparable requirements."""
+    scopes: dict[str, set[tuple]] = defaultdict(set)
+    values: dict[str, set[tuple]] = defaultdict(set)
+    for item in requirements:
+        group = item.conflict_group
+        if group is not None and item.value != "unknown":
+            definition = PARAMETERS.get(item.parameter)
+            scopes[group].add(_scope_key(item))
+            values[group].add(_value_key(item.value, definition.quantity if definition else None))
 
-    active: dict[int, str] = {}
-    allocated: set[str] = set()
-    retained: set[str] = set()
-    incomplete: set[str] = set()
-    counter = 0
-
-    def assign(indices: set[int], labels: set[str]) -> None:
-        nonlocal counter
-        preferred = min(labels - allocated, default=None)
-        if preferred is None:
-            while True:
-                counter += 1
-                preferred = f"C{counter}"
-                if preferred not in reported and preferred not in allocated:
-                    break
-        allocated.add(preferred)
-        active.update(dict.fromkeys(indices, preferred))
-
-    def record_key(index: int) -> str:
-        return requirements[index].model_dump_json(exclude={"evidence", "conflict_group"})
-
-    for indices in sorted(scopes.values(), key=lambda members: min(map(record_key, members))):
-        explicit: dict[str, list[int]] = defaultdict(list)
-        numeric: dict[tuple, list[int]] = defaultdict(list)
-        for index in indices:
-            item = requirements[index]
-            for group in memberships[index]:
-                explicit[group].append(index)
-            shape = _comparable_shape(item)
-            if shape is not None and item.applicability == "applicable" and item.obligation is not None:
-                numeric[item.obligation, shape].append(index)
-        links: list[tuple[set[int], set[str]]] = []
-        for group, members in explicit.items():
-            definition = PARAMETERS.get(requirements[members[0]].parameter)
-            quantity = definition.quantity if definition else None
-            if len({_value_key(requirements[index].value, quantity) for index in members}) > 1:
-                links.append((set(members), {group}))
-                retained.add(group)
-            else:
-                incomplete.add(group)
-        for members in numeric.values():
-            if len(members) > 1:
-                links.append((set(members), set()))
-
-        groups: list[tuple[set[int], set[str]]] = []
-        for members, labels in links:
-            separate = []
-            for existing, existing_labels in groups:
-                if members & existing:
-                    members.update(existing)
-                    labels.update(existing_labels)
-                else:
-                    separate.append((existing, existing_labels))
-            groups = [*separate, (members, labels)]
-        for members, labels in sorted(groups, key=lambda group: min(map(record_key, group[0]))):
-            assign(members, labels)
-
-    for group in sorted((reported - retained) | incomplete):
+    invalid = {group for group in reported if len(scopes[group]) != 1 or len(values[group]) < 2}
+    for group in sorted(invalid):
         diagnostics.append(ValidationDiagnostic(
-            "conflict_group", "A reported group lacks distinct validated members in a comparable scope", group,
+            "conflict_group", "A reported group lacks distinct validated members in a comparable scope",
+            {"group": group, "members": reported[group]},
         ))
     return [
-        item if item.conflict_group == active.get(index)
-        else item.model_copy(update={"conflict_group": active.get(index)})
-        for index, item in enumerate(requirements)
+        item.model_copy(update={"conflict_group": None})
+        if item.conflict_group is not None and (item.conflict_group in invalid or item.value == "unknown")
+        else item
+        for item in requirements
     ]
 
 
 def _complete_essentials(requirements: list[TechnicalRequirement]) -> list[TechnicalRequirement]:
     """Keep omissions unknown, except for explicitly irrelevant electrical fields."""
     choices = {
-        (item.parameter, item.value.value)
+        (item.parameter, item.value)
         for item in requirements
-        if isinstance(item.value, ChoiceValue) and item.applicability == "applicable"
-        and not (item.models or item.component or item.subject or item.conditions
+        if isinstance(item.value, str) and item.parameter in {"electricity_required", "current_type"}
+        and item.applicability == "applicable"
+        and not (item.models or item.subject or item.conditions
                  or item.alternative_group or item.conflict_group)
     }
     applicable_choices = {
-        (item.parameter, item.value.value)
+        (item.parameter, item.value)
         for item in requirements
-        if isinstance(item.value, ChoiceValue) and item.applicability == "applicable"
+        if isinstance(item.value, str) and item.parameter in {"electricity_required", "current_type"}
+        and item.applicability == "applicable"
     }
     irrelevant: set[str] = set()
     if ("electricity_required", "no") in choices and ("electricity_required", "yes") not in applicable_choices:
@@ -537,14 +457,17 @@ def _complete_essentials(requirements: list[TechnicalRequirement]) -> list[Techn
 
     result = [
         item for item in requirements
-        if not (item.parameter in irrelevant and isinstance(item.value, UnknownValue))
+        if not (item.parameter in irrelevant and item.value == "unknown")
     ]
-    present = {item.parameter for item in result if item.applicability == "applicable"}
+    present = {
+        item.parameter for item in result
+        if item.applicability == "applicable" or item.value == "unknown"
+    }
     for parameter, definition in PARAMETERS.items():
-        if definition.essential and parameter not in present and parameter not in irrelevant:
+        if parameter not in present and parameter not in irrelevant:
             result.append(TechnicalRequirement(
-                category=definition.category, parameter=parameter, value=UnknownValue(type="unknown"),
-                obligation=None, applicability="applicable", models=[], component=None, subject=None,
+                category=definition.category, parameter=parameter, value="unknown",
+                obligation=None, applicability="applicable", models=[], subject=None,
                 conditions=[], alternative_group=None, alternative_option=None, conflict_group=None, evidence=[],
             ))
     return result

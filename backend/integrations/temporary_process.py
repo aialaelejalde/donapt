@@ -1,5 +1,6 @@
 """Manage temporary processes and enforce execution time limits."""
 
+import logging
 import multiprocessing
 import pickle
 import socket
@@ -12,6 +13,8 @@ from typing import TypeVar
 
 
 _T = TypeVar("_T")
+_LOGGER = logging.getLogger(__name__)
+_LENGTH_BYTES = 8
 
 
 class WorkerError(RuntimeError):
@@ -46,18 +49,25 @@ def run_timed(operation: Callable[..., _T], timeout: float, *args) -> _T:
                 writer.send_bytes(handle)
                 writer.close()
             child.close()
+            phase = "send"
             try:
                 _send(parent, args, deadline)
-                reply = _receive(parent, deadline)
+                phase = "receive"
+                data = _receive(parent, deadline)
+                phase = "deserialize"
+                reply = _decode(data, deadline)
             except TimeoutError:
                 raise TimeoutError("deadline exceeded") from None
-            except (EOFError, OSError, pickle.UnpicklingError):
+            except (EOFError, OSError, pickle.UnpicklingError) as error:
+                _LOGGER.warning("Worker reply failed: phase=%s error=%s exitcode=%s",
+                                phase, type(error).__name__, process.exitcode)
                 raise WorkerError("worker exited without a result") from None
             process.join(_remaining(deadline))
             _remaining(deadline)
             if process.is_alive():
                 raise TimeoutError("deadline exceeded")
             if process.exitcode:
+                _LOGGER.warning("Worker exited after replying: exitcode=%s", process.exitcode)
                 raise WorkerError("worker exited without a result")
             success, result = reply
             if not success:
@@ -84,20 +94,31 @@ def _remaining(deadline: float) -> float:
 def _send(connection: socket.socket, value: object, deadline: float) -> None:
     _remaining(deadline)
     data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    # Keep both directions open while the worker is running.
+    connection.settimeout(_remaining(deadline))
+    connection.sendall(len(data).to_bytes(_LENGTH_BYTES, "big"))
     connection.settimeout(_remaining(deadline))
     connection.sendall(data)
     _remaining(deadline)
-    connection.shutdown(socket.SHUT_WR)
 
 
-def _receive(connection: socket.socket, deadline: float):
+def _receive(connection: socket.socket, deadline: float) -> bytearray:
+    size = int.from_bytes(_read_exactly(connection, _LENGTH_BYTES, deadline), "big")
+    return _read_exactly(connection, size, deadline)
+
+
+def _read_exactly(connection: socket.socket, size: int, deadline: float) -> bytearray:
     data = bytearray()
-    while True:
+    while len(data) < size:
         connection.settimeout(_remaining(deadline))
-        chunk = connection.recv(65_536)
+        chunk = connection.recv(min(65_536, size - len(data)))
         if not chunk:
-            break
+            raise EOFError
         data.extend(chunk)
+    return data
+
+
+def _decode(data: bytearray, deadline: float):
     _remaining(deadline)
     value = pickle.loads(data)
     _remaining(deadline)
@@ -117,15 +138,19 @@ def _windows_worker(reader: Connection, worker: Callable, operation: Callable, d
 def _worker(connection: socket.socket, operation: Callable, deadline: float) -> None:
     """Execute the operation and return its result or a safe error message."""
     with connection:
+        phase = "receive"
         try:
-            args = _receive(connection, deadline)
+            data = _receive(connection, deadline)
+            phase = "deserialize"
+            args = _decode(data, deadline)
             try:
                 reply = True, operation(*args)
             except SafeWorkerError as error:
                 reply = False, str(error)
             except Exception as error:
                 reply = False, type(error).__name__
+            phase = "send"
             _send(connection, reply, deadline)
-        except (EOFError, OSError, pickle.PickleError):
-            # The parent may have closed the channel at its deadline.
+        except (EOFError, OSError, pickle.PickleError) as error:
+            _LOGGER.warning("Worker channel failed: phase=%s error=%s", phase, type(error).__name__)
             return

@@ -15,9 +15,10 @@ from time import monotonic
 import pymupdf
 
 from backend.document_search.collection import AuthorizedDocument
+from backend.integrations import temporary_process
 from backend.integrations.temporary_process import WorkerError, run_timed as _run_timed
 from backend.settings import (
-    TECHNICAL_BM25_TIMEOUT, TECHNICAL_INPUT_TOKENS, TECHNICAL_SEMANTIC_TIMEOUT,
+    TECHNICAL_BM25_TIMEOUT, TECHNICAL_INPUT_TOKENS, TECHNICAL_SEMANTIC_TIMEOUT, TECHNICAL_TABLE_TIMEOUT,
 )
 from backend.technical_extraction.catalogue import RETRIEVAL_QUERIES
 from backend.technical_extraction.validation import DocumentarySource
@@ -97,13 +98,16 @@ def prepare_retrieval(
     semantic = _run_retriever(_semantic, original, tuple(query[1] for query in queries),
                               TECHNICAL_SEMANTIC_TIMEOUT, "Semantic retrieval", diagnostics)
 
-    missing = {doc.identifier for doc in original if doc.identifier not in lexical and doc.identifier not in semantic}
-    if missing == {doc.identifier for doc in original}:
-        raise RetrievalError("Both retrieval methods failed and the full collection exceeds the budget")
+    failed = {doc.identifier for doc in original if doc.identifier not in lexical and doc.identifier not in semantic}
+    if len(failed) == len(original):
+        raise RetrievalError("Both retrieval methods failed and the full collection exceeds the budget; "
+                             "retrieval coverage is unavailable")
 
-    # A document without either ranking is retained in full or fails explicitly.
+    missing = {doc.identifier for doc in original
+               if not any(lexical.get(doc.identifier, ())) and not any(semantic.get(doc.identifier, ()))}
     for identifier in sorted(missing):
-        diagnostics.append(f"Both retrieval methods failed for {identifier}; keeping its full context")
+        status = "Both retrieval methods failed" if identifier in failed else "No retrieval matches"
+        diagnostics.append(f"{status} for {identifier}; rank-based coverage unavailable, keeping its full text")
     mandatory = tuple(
         (doc.identifier, page.number)
         for doc in full for page in doc.pages if page.number == 1 or doc.identifier in missing
@@ -111,7 +115,8 @@ def prepare_retrieval(
     mandatory_set = set(mandatory)
     ranked = _select_pages(original, lexical, semantic)
     optional = tuple(key for key in ranked if key not in mandatory_set)
-    chosen, tokens = _fit_pages(full, mandatory, optional, count_tokens, max_tokens, tokens)
+    chosen, tokens = _fit_pages(full, mandatory, optional, count_tokens, max_tokens, tokens,
+                                without_coverage=tuple(sorted(missing)))
     return _prepared(original, chosen, tokens, diagnostics)
 
 
@@ -137,11 +142,29 @@ def _original_documents(documents: Sequence[AuthorizedDocument]) -> tuple[_Docum
 def _with_tables(
     original: tuple[_Document, ...], documents: Sequence[AuthorizedDocument], diagnostics: list[str],
 ) -> tuple[_Document, ...]:
+    try:
+        enriched, notices = temporary_process.run_timed(
+            _reconstruct_tables, TECHNICAL_TABLE_TIMEOUT, original,
+            tuple(document.legal_review.pdf for document in documents),
+        )
+    except TimeoutError:
+        diagnostics.append(f"Native table reconstruction timed out after {TECHNICAL_TABLE_TIMEOUT} s; using original text")
+        return original
+    except (WorkerError, OSError) as error:
+        diagnostics.append(f"Native table reconstruction failed: {error}; using original text")
+        return original
+    diagnostics.extend(notices)
+    return enriched
+
+
+def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[bytes | None, ...]):
+    """Reconstruct tables without changing the original page text."""
+    diagnostics: list[str] = []
     enriched = []
-    for doc, authorized in zip(original, documents, strict=True):
+    for doc, data in zip(original, pdfs, strict=True):
         pages = list(doc.pages)
         try:
-            with pymupdf.open(stream=authorized.legal_review.pdf, filetype="pdf") as pdf:
+            with pymupdf.open(stream=data, filetype="pdf") as pdf:
                 if pdf.page_count != len(pages):
                     raise RetrievalError(f"PDF page records do not match {doc.identifier}")
                 for index, page in enumerate(doc.pages):
@@ -159,7 +182,7 @@ def _with_tables(
                 raise
             raise RetrievalError(f"Could not open authorized PDF {doc.identifier}") from error
         enriched.append(_Document(doc.identifier, tuple(pages)))
-    return tuple(enriched)
+    return tuple(enriched), diagnostics
 
 
 def _payload(documents: tuple[_Document, ...]) -> list[dict]:
@@ -199,6 +222,7 @@ def _count(documents: tuple[_Document, ...], count_tokens: Callable[[list[dict]]
 def _fit_pages(
     documents: tuple[_Document, ...], mandatory: tuple[_PageKey, ...], optional: tuple[_PageKey, ...],
     count_tokens: Callable[[list[dict]], int], max_tokens: int, full_tokens: int,
+    *, without_coverage: tuple[str, ...] = (),
 ) -> tuple[tuple[_Document, ...], int]:
     """Select pages by priority without exceeding the token budget."""
     def subset(size: int) -> tuple[_Document, ...]:
@@ -216,7 +240,10 @@ def _fit_pages(
         chosen = subset(0)
         tokens = _count(chosen, count_tokens)
     if tokens > max_tokens:
-        raise RetrievalError("Required covers or fallback document text exceed the input budget")
+        message = "Required covers or fallback document text exceed the input budget"
+        if without_coverage:
+            message += f"; retrieval coverage unavailable for {', '.join(without_coverage)}"
+        raise RetrievalError(message)
 
     low, high = 0, len(optional)
     while high - low > 1:
@@ -245,11 +272,10 @@ def _select_pages(
     empty = ((),) * len(RETRIEVAL_QUERIES)
     for doc in documents:
         fused[doc.identifier] = tuple(
-            _fuse(left, right)[:_PAGES_PER_TOPIC]
+            _fuse(left, right)
             for left, right in zip(lexical.get(doc.identifier, empty), semantic.get(doc.identifier, empty), strict=True)
         )
-    direct: list[_PageKey] = []
-    for rank in range(_PAGES_PER_TOPIC):
+    def at_rank(rank: int):
         for essential in (True, False):
             for topic, query in enumerate(RETRIEVAL_QUERIES):
                 if query.essential != essential:
@@ -257,16 +283,18 @@ def _select_pages(
                 for doc in documents:
                     pages = fused[doc.identifier][topic]
                     if rank < len(pages):
-                        direct.append((doc.identifier, pages[rank]))
+                        yield doc.identifier, pages[rank]
 
-    direct = list(dict.fromkeys(direct))
+    direct = list(dict.fromkeys(key for rank in range(_PAGES_PER_TOPIC) for key in at_rank(rank)))
     page_counts = {doc.identifier: len(doc.pages) for doc in documents}
     adjacent = [
         (identifier, neighbor)
         for identifier, page in direct for neighbor in (page - 1, page + 1)
         if 1 <= neighbor <= page_counts[identifier]
     ]
-    return tuple(dict.fromkeys([*((doc.identifier, 1) for doc in documents), *direct, *adjacent]))
+    depth = max((len(pages) for topics in fused.values() for pages in topics), default=0)
+    remaining = (key for rank in range(_PAGES_PER_TOPIC, depth) for key in at_rank(rank))
+    return tuple(dict.fromkeys([*((doc.identifier, 1) for doc in documents), *direct, *adjacent, *remaining]))
 
 
 def _bm25(documents: tuple[_Document, ...], queries: tuple[str, ...]) -> _Rankings:
@@ -394,4 +422,6 @@ def _run_retriever(
     finally:
         _LOGGER.info("%s took %.3f s", label, monotonic() - started)
     diagnostics.extend(f"{label} failed for {doc.identifier}" for doc in documents if doc.identifier not in rankings)
+    diagnostics.extend(f"{label} found no matches for {identifier}"
+                       for identifier, ranking in rankings.items() if not any(ranking))
     return rankings

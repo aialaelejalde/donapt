@@ -5,7 +5,7 @@ structured specifications from the language model, and process its response.
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
@@ -16,7 +16,7 @@ from backend.settings import (
     TECHNICAL_EXTRACTION_MODEL, TECHNICAL_EXTRACTION_REASONING_EFFORT, TECHNICAL_EXTRACTION_TIMEOUT,
     TECHNICAL_INPUT_TOKENS, TECHNICAL_OUTPUT_TOKENS,
 )
-from backend.technical_extraction.catalogue import CONDITION_PARAMETERS, PARAMETERS
+from backend.technical_extraction.catalogue import CATEGORIES, EXTRACTION_GUIDANCE, PARAMETERS
 from backend.technical_extraction.retrieval import prepare_retrieval
 from backend.technical_extraction.schema import structured_output_schema
 from backend.technical_extraction.validation import ValidatedExtraction, validate_extraction
@@ -96,21 +96,22 @@ def extract_technical_requirements(
     finally:
         _LOGGER.info("Technical validation took %.3f s; diagnostics=%s",
                      monotonic() - started, len(result.diagnostics) if result is not None else None)
-    return result
+    return replace(result, retrieval_diagnostics=prepared.diagnostics)
 
 
 def _instructions() -> str:
-    """Build the extraction instructions using the technical catalogue and supported conditions."""
+    """Build the extraction instructions using the technical catalogue."""
     catalogue = {
-        name: {**asdict(parameter), "value_types": parameter.allowed_types}
-        for name, parameter in PARAMETERS.items()
+        category: {"essential": {}, "additional_guidance": EXTRACTION_GUIDANCE[category]}
+        for category in CATEGORIES
     }
-    conditions = {
-        name: {**asdict(parameter), "value_types": parameter.allowed_types}
-        for name, parameter in CONDITION_PARAMETERS.items()
-    }
+    for name, parameter in PARAMETERS.items():
+        entry = {"description": parameter.description,
+                 "formats": ["numeric", "range", "set"] if parameter.quantity else ["string"]}
+        if parameter.choices:
+            entry["allowed_values"] = [*parameter.choices, "unknown"]
+        catalogue[parameter.category]["essential"][name] = entry
     return (
         _PROMPT.read_text(encoding="utf-8")
         .replace("{{technical_catalogue}}", json.dumps(catalogue, ensure_ascii=False))
-        .replace("{{supported_condition_parameters}}", json.dumps(conditions, ensure_ascii=False))
     )

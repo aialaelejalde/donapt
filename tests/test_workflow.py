@@ -18,7 +18,7 @@ from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.legal_review.validator import OPERATIONS
 from backend.technical_extraction import extraction
-from backend.technical_extraction.validation import validate_extraction
+from backend.technical_extraction.validation import UnusableExtractionError, ValidationDiagnostic, validate_extraction
 from backend.workflow import run
 
 
@@ -790,14 +790,18 @@ def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
     extraction_stage.assert_not_called()
 
 
+@pytest.mark.parametrize("error", [
+    TimeoutError("deadline exceeded"),
+    UnusableExtractionError([ValidationDiagnostic("requirements[0]", "Quote is not literal", {})]),
+])
 def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
-    monkeypatch, phases, extraction_stage,
+    monkeypatch, phases, extraction_stage, error,
 ):
     candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], RuntimeError(), [], []]))
     phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
     monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
-    extraction_stage.side_effect = TimeoutError("deadline exceeded")
+    extraction_stage.side_effect = error
 
     assessment = finish_assessment()
 
@@ -805,7 +809,8 @@ def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
     assert len(assessment.documents) == 1
     assert assessment.extraction_status == "technical_error"
     assert assessment.extraction_result is None
-    assert assessment.extraction_error == "deadline exceeded"
+    assert assessment.extraction_error == str(error)
+    assert assessment.extraction_diagnostics == getattr(error, "diagnostics", ())
     assert assessment.advance() == ()
     extraction_stage.assert_called_once()
 
@@ -865,7 +870,7 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, ex
 
     assert assessment.extraction_status == "completed"
     assert assessment.extraction_error is None
-    assert all(item.value.type == "unknown" for item in assessment.extraction_result.requirements)
+    assert all(item.value == "unknown" for item in assessment.extraction_result.requirements)
     assert [doc.candidate.document_url for doc in assessment.documents] == [DOWNLOAD_URL]
     identity_count.assert_called_once_with(identify.call_args.args[0])
     payload = generate.call_args.args[2]
