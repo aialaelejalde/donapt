@@ -26,10 +26,10 @@ _CONDITION = {
 }
 
 
-def reported_condition(answers):
+def reported_condition(answers, requirement_id=REPORTED_CONDITION):
     """Assign a compatibility status based on the reported equipment condition."""
     status, reason = _CONDITION[answers["equipment_condition"]]
-    return Finding(REPORTED_CONDITION, "applicable", status, reason, ("form:equipment_condition",), "python")
+    return Finding(requirement_id, "applicable", status, reason, ("form:equipment_condition",), "python")
 
 
 def direct_scope(requirement):
@@ -44,11 +44,11 @@ def direct_scope(requirement):
     )
 
 
-def evaluate(requirement_id, requirements, answers, environment, blocked):
+def evaluate(requirement_id, requirements, answers, environment):
     """Evaluate a technical requirement using deterministic rules or return None if contextual evaluation is needed."""
     requirement = requirements[requirement_id]
     parameter, value = requirement.parameter, requirement.value
-    if requirement_id in blocked or not direct_scope(requirement) or requirement.obligation not in {
+    if not direct_scope(requirement) or requirement.obligation not in {
         "required", "recommended",
     }:
         return None
@@ -75,6 +75,8 @@ def evaluate(requirement_id, requirements, answers, environment, blocked):
 
     if parameter not in {"voltage", "frequency", *_ENVIRONMENT} or isinstance(value, str):
         return None
+    if isinstance(value, RangeValue) and value.tolerance is not None:
+        return None
     isolated = isinstance(value, NumericSpecification) and value.tolerance is None
     if parameter in _ENVIRONMENT and isolated:
         return None
@@ -82,7 +84,7 @@ def evaluate(requirement_id, requirements, answers, environment, blocked):
         current = [(key, item) for key, item in requirements.items()
                    if item.parameter == "current_type"
                    and item.value != "unknown"]
-        if (len(current) != 1 or current[0][0] in blocked or not direct_scope(current[0][1])
+        if (len(current) != 1 or not direct_scope(current[0][1])
                 or current[0][1].value != "AC" or set(current[0][1].models) != set(requirement.models)
                 or answers.get("frequency") is None
                 or any(item.unit.lower().replace(" ", "").endswith("dc") for item in numeric_items(value))):
@@ -168,8 +170,8 @@ def _matches(value, quantity, low, high):
     """Check whether the full observed range is covered by the permitted values, ranges and tolerances."""
     if isinstance(value, RangeValue):
         return _contains((
-            _bound(value.min, value.tolerance, quantity, True),
-            _bound(value.max, value.tolerance, quantity, False),
+            _bound(value.min, None, quantity, True),
+            _bound(value.max, None, quantity, False),
         ), low, high)
     members = value.values if isinstance(value, SetValue) else (value,)
     bands = sorted(

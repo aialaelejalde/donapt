@@ -4,11 +4,11 @@
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
 from backend.technical_extraction.catalogue import Category
-from backend.technical_extraction.schema import Nonblank, TechnicalRequirement
-from backend.technical_extraction.validation import ValidatedExtraction
+from backend.technical_extraction.schema import DocumentSource, EquipmentOverview, Nonblank, TechnicalRequirement
+from backend.technical_extraction.validation import ValidatedExtraction, ValidationDiagnostic
 
 PositiveMeasurement = Annotated[FiniteFloat, Field(gt=0)]
 Answer = Literal["yes", "no", "unknown"]
@@ -65,16 +65,6 @@ class EnvironmentalData(_Record):
     provenance: dict[str, str]
     limitations: tuple[str, ...] = ()
 
-    @model_validator(mode="after")
-    def check_extremes(self):
-        """Validate temperature and humidity ranges."""
-        if self.outdoor_temperature_c and self.outdoor_temperature_c[0] > self.outdoor_temperature_c[1]:
-            raise ValueError("Temperature extrema are reversed")
-        if self.outdoor_humidity_pct:
-            low, high = self.outdoor_humidity_pct
-            if not 0 <= low <= high <= 100:
-                raise ValueError("Invalid relative humidity extrema")
-        return self
 
 
 @dataclass(frozen=True)
@@ -137,15 +127,38 @@ class Finding:
 
 
 @dataclass(frozen=True)
-class AssessmentResult:
-    """Store the overall assessment outcome, individual findings, limitations and supporting information."""
+class ReportingData:
+    """Information ready for reporting, without internal diagnostics."""
+
     outcome: Outcome
     findings: tuple[Finding, ...]
     limitations: tuple[str, ...]
-    diagnostics: tuple[str, ...]
-    inputs: AssessmentInput
+    manufacturer: str
+    model: str
+    variant_status: str
+    locality_id: str | None
+    answers: dict[str, object]
+    environment: EnvironmentalData | None
+    equipment: EquipmentOverview
     requirements: dict[str, TechnicalRequirement]
     assignments: dict[str, Assignment]
     evidence: dict[str, object]
-    source_ids: tuple[str, ...]
+    sources: tuple[DocumentSource, ...]
+    document_urls: tuple[tuple[str, str], ...]
     categories: dict[str, tuple[Category, ...]]
+
+
+@dataclass(frozen=True)
+class ContextualDiagnostic:
+    section: Literal["response", "evaluations", "contradictions"]
+    requirement_id: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class AssessmentResult:
+    reporting_data: ReportingData
+    diagnostics: tuple[ContextualDiagnostic, ...]
+    original_findings: tuple[Finding, ...]
+    extraction_diagnostics: tuple[ValidationDiagnostic, ...]
+    retrieval_diagnostics: tuple[str, ...]
