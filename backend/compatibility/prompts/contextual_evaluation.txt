@@ -50,6 +50,8 @@ Apply the following criteria:
 - Potential risk: no alternative is confirmed compatible and a relevant potential risk remains.
 - Not confirmed: no alternative is confirmed compatible, and available information is insufficient or conflicting.
 
+For each Compatible alternative group, return the original alternative_option identifier of one complete compatible option in the compatible_option field. For all other evaluations, return null in this field.
+
 Do not declare incompatibility solely because one permitted alternative is unavailable. An incomplete alternative cannot establish compatibility. Missing, rejected or unresolved requirements must not be interpreted as fulfilled.
 
 Preserve documented contradictions as Not confirmed. Do not select one conflicting specification, combine incompatible values or resolve contradictions through assumptions. Retain the conflicting evidence.
