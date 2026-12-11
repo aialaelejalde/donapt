@@ -54,7 +54,7 @@ def response(context):
              evidence=documentary_references(context, row["members"]),
              compatible_option=None)
         for row in context["assignments"]
-    ], "contradictions": []}
+    ], "deterministic_revisions": []}
 
 
 def documentary_references(context, members):
@@ -90,9 +90,10 @@ def test_hidden_fields_and_notes_contradiction(monkeypatch):
     def contextual(context):
         assert not {"voltage", "frequency", "main_source", "backup_power"} & context["visible_answers"].keys()
         assert "form:voltage" not in context["evidence"]
-        return {"evaluations": [], "contradictions": [{
-            "requirement_id": "R1", "reason": "The notes report a supply.",
-            "evidence": ["form:electricity_supply", "form:facility_notes"],
+        return {"evaluations": [], "deterministic_revisions": [{
+            "requirement_id": "R1", "applicability": "applicable", "status": "not_confirmed",
+            "reason": "The notes report a supply.",
+            "evidence": ["doc:R1:0", "form:electricity_supply", "form:facility_notes"],
         }]}
     monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
     result = assess(inputs([requirement("electricity_required", "yes")],
@@ -199,7 +200,7 @@ def test_compatible_group_requires_complete_option(monkeypatch, option, accepted
         return {"evaluations": [{
             "requirement_id": "G1", "applicability": "applicable", "status": "compatible",
             "reason": "The option is supported.", "evidence": ["doc:R2:0"], "compatible_option": option,
-        }], "contradictions": []}
+        }], "deterministic_revisions": []}
 
     monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
     request = inputs([requirement(alternative_group="G1", alternative_option=key) for key in ("A", "B")])
@@ -218,40 +219,110 @@ def test_discrete_tolerance_does_not_fill_the_gap():
     assert get(assess(inputs([record], frequency=60))).status == "compatible"
 
 
-def test_conflicting_specs_are_not_compared_as_independent_limits(monkeypatch):
-    monkeypatch.setattr(contextual_evaluation, "evaluate", response)
+@pytest.mark.parametrize("include_conflict_peer", [True, False])
+def test_documentary_conflict_requires_evidence_for_each_member(monkeypatch, include_conflict_peer):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0]["evidence"] = ["doc:R1:0", "doc:R3:0"]
+        if include_conflict_peer:
+            raw["evaluations"][0]["evidence"].append("doc:R2:0")
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
     specs = [requirement(
         value={"type": "numeric", "value": frequency, "unit": "Hz"}, conflict_group="C1",
     ) for frequency in (50, 60)]
-    result = assess(inputs(specs))
+    result = assess(inputs([*specs, requirement(subject="heater")]))
     assert get(result).status == get(result, "R2").status == "not_confirmed"
-    assert set(get(result).evidence) == {"doc:R1:0", "doc:R2:0"}
+    assert get(result).synthetic is not include_conflict_peer
+    if include_conflict_peer:
+        assert set(get(result).evidence) == {"doc:R1:0", "doc:R2:0", "doc:R3:0"}
+    else:
+        assert "evidence for each member" in result.diagnostics[0].reason
     assert result.reporting_data.outcome == "Further assessment required"
+
+
+@pytest.mark.parametrize(("applicability", "status", "references", "rejection"), [
+    ("applicable", "not_confirmed", ("own", "peer"), None),
+    ("uncertain", "not_confirmed", ("own", "peer"), None),
+    ("applicable", "not_confirmed", ("own",), "evidence for each member"),
+    ("uncertain", "not_confirmed", ("own",), "evidence for each member"),
+    ("not_applicable", None, ("own", "peer"), None),
+    ("not_applicable", None, ("own",), None),
+    ("not_applicable", None, ("peer",), "Missing documentary evidence"),
+    ("not_applicable", None, ("own", "unknown"), "Unknown evidence reference"),
+    ("not_applicable", "not_confirmed", ("own", "peer"), "no status"),
+    ("applicable", "compatible", ("own", "peer"), "requires Not confirmed"),
+])
+def test_documentary_conflict_respects_applicability(monkeypatch, applicability, status, references, rejection):
+    def contextual(context):
+        raw = response(context)
+        for row in raw["evaluations"]:
+            key = row["requirement_id"]
+            peer = "R2" if key == "R1" else "R1"
+            ids = {"own": f"doc:{key}:0", "peer": f"doc:{peer}:0", "unknown": f"doc:{peer}:99"}
+            row.update(applicability=applicability, status=status,
+                       evidence=[*(ids[ref] for ref in references), "form:equipment_notes"])
+        return raw
+
+    conflict_evidence = [
+        {"document_id": "D1", "page": 1, "quote": "First specification."},
+        {"document_id": "D1", "page": 2, "quote": "Supporting specification."},
+    ]
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    records = [requirement(subject="Excluded option", conflict_group="C1", evidence=conflict_evidence)] * 2
+    result = assess(inputs([*records, requirement()], equipment_notes="The option is excluded."))
+    reporting = result.reporting_data
+    if rejection is None:
+        assert not result.diagnostics
+    else:
+        assert len(result.diagnostics) == 2
+        assert all(rejection in diagnostic.reason for diagnostic in result.diagnostics)
+    if rejection is None and applicability == "not_applicable":
+        assert reporting.outcome == "No incompatibilities identified"
+        assert {item.requirement_id for item in result.trace.non_applicable_findings} == {"R1", "R2"}
+        assert all(item.status is None for item in result.trace.non_applicable_findings)
+        assert all(len(item.evidence) == len(references) + 1 for item in result.trace.non_applicable_findings)
+        assert not {"R1", "R2"} & reporting.assignments.keys()
+        assert {ref for ref in result.trace.evidence if ref.startswith(("doc:R1:", "doc:R2:"))} == {
+            f"doc:{key}:{i}" for key in ("R1", "R2") for i in range(2)
+        }
+        assert result.trace.requirements["R1"].conflict_group == "C1"
+        assert not {"R1", "R2"} & reporting.requirements.keys()
+        assert not any(ref.startswith(("doc:R1:", "doc:R2:")) for ref in reporting.evidence)
+    else:
+        assert not result.trace.non_applicable_findings
+        assert reporting.outcome == "Further assessment required"
 
 
 @pytest.mark.parametrize(("evaluations", "contradictions", "direct_status", "synthetic", "general_limit"), [
     ("invalid", "valid", "not_confirmed", True, False),
     ("valid", "invalid_section", "incompatible", False, True),
     ("valid", "identified", "not_confirmed", False, False),
+    ("valid", "missing_own_document", "not_confirmed", False, False),
     ("valid", "unknown_id", "incompatible", False, True),
 ])
 def test_response_sections_fail_independently(monkeypatch, evaluations, contradictions,
                                               direct_status, synthetic, general_limit):
     def contextual(context):
         raw = response(context)
-        raw["contradictions"] = [{
+        raw["deterministic_revisions"] = [{
             "requirement_id": "R1",
+            "applicability": "applicable", "status": "not_confirmed",
             "reason": "The notes report a power supply.",
-            "evidence": ["form:electricity_supply", "form:facility_notes"],
+            "evidence": ["doc:R1:0", "form:electricity_supply", "form:facility_notes"],
         }]
         if evaluations == "invalid":
             raw["evaluations"] = None
         if contradictions == "invalid_section":
-            raw["contradictions"] = {}
+            raw["deterministic_revisions"] = {}
         elif contradictions == "identified":
-            raw["contradictions"][0]["evidence"] = ["form:missing"]
+            raw["deterministic_revisions"][0]["evidence"] = ["form:missing"]
+        elif contradictions == "missing_own_document":
+            raw["deterministic_revisions"][0]["evidence"].remove("doc:R1:0")
+            raw["deterministic_revisions"][0]["evidence"].append("doc:R2:0")
         elif contradictions == "unknown_id":
-            raw["contradictions"][0]["requirement_id"] = "missing"
+            raw["deterministic_revisions"][0]["requirement_id"] = "missing"
         return raw
 
     monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
@@ -270,6 +341,9 @@ def test_response_sections_fail_independently(monkeypatch, evaluations, contradi
         assert result.diagnostics[0].requirement_id == "R1"
         assert result.diagnostics[0].reason == "Unknown evidence reference"
         assert "Unknown evidence reference" not in direct.reason
+    if contradictions == "missing_own_document":
+        assert result.diagnostics[0].reason == "Missing documentary evidence for the assignment"
+        assert "doc:R2:0" not in direct.evidence
     if direct_status == "incompatible":
         assert result.reporting_data.outcome == "Incompatibilities identified"
 
@@ -296,6 +370,151 @@ def test_invalid_contextual_rows_are_not_repaired(monkeypatch, applicability, st
     assert get(result, "R2").status == "compatible"
 
 
+@pytest.mark.parametrize(("reference", "allowed"), [
+    ("form:country", False), ("form:technical_maintenance", False),
+    ("geo:outdoor_temperature_c", False), ("geo:outdoor_humidity_pct", False),
+    ("geo:provenance", False), ("geo:altitude_m", True),
+    ("form:equipment_notes", True), ("form:clean_water", True),
+])
+def test_contextual_incompatibility_requires_known_conditions(monkeypatch, reference, allowed):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0].update(status="incompatible", evidence=["doc:R1:0", reference, "form:locality"])
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    request = replace(inputs([requirement(subject="heater")], equipment_notes="No heater is installed.",
+                             clean_water="no"), locality_id="bilbao", environment=EnvironmentalData(
+        locality_id="bilbao", altitude_m=1000, outdoor_temperature_c=(8, 25),
+        outdoor_humidity_pct=(65, 75), provenance={"source": "fixture"},
+    ))
+    result = assess(request)
+    assert get(result).status == ("incompatible" if allowed else "not_confirmed")
+    assert bool(result.diagnostics) is not allowed
+
+
+def test_informative_status_does_not_establish_sufficiency(monkeypatch):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0]["status"] = "compatible"
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    result = assess(inputs([requirement(subject="heater", obligation="informative")]))
+    assert result.reporting_data.outcome == "Unable to assess"
+
+
+@pytest.mark.parametrize("cite_both", [False, True])
+def test_compatible_option_needs_each_mandatory_members_evidence(monkeypatch, cite_both):
+    def contextual(context):
+        raw = response(context)
+        refs = ["doc:R1:0", "doc:R2:0"] if cite_both else ["doc:R1:0"]
+        raw["evaluations"][0].update(status="compatible", compatible_option="A", evidence=refs)
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    records = [requirement(alternative_group="G", alternative_option=option) for option in ("A", "A", "B")]
+    result = assess(inputs(records))
+    assert get(result, "G").status == ("compatible" if cite_both else "not_confirmed")
+    assert bool(result.diagnostics) is not cite_both
+
+
+@pytest.mark.parametrize(("notes", "status", "applicability", "revision_refs", "expected"), [
+    ("The rated adapter is not used.", None, "not_applicable", ["doc:R1:0", "form:facility_notes"], None),
+    ("The current installation is at 800 m.", "compatible", "applicable",
+     ["doc:R1:0", "form:facility_notes"], "compatible"),
+    ("The current installation is at 800 m.", "compatible", "applicable", ["doc:R1:0"], "not_confirmed"),
+    ("", "compatible", "applicable", ["doc:R1:0"], "incompatible"),
+])
+def test_deterministic_revision_can_use_notes_without_a_form_contradiction(
+    monkeypatch, notes, status, applicability, revision_refs, expected,
+):
+    def contextual(context):
+        raw = response(context)
+        raw["deterministic_revisions"] = [{
+            "requirement_id": "R1", "applicability": applicability, "status": status,
+            "reason": "The notes clarify the intended installation.", "evidence": revision_refs,
+        }]
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    limit = requirement("operating_altitude", {"type": "range", "min": None,
+                        "max": {"value": 900, "unit": "m", "inclusive": True}},
+                        category="environmental_conditions")
+    request = replace(inputs([limit, requirement(subject="heater")], facility_notes=notes),
+                      locality_id="bilbao", environment=EnvironmentalData(
+                          locality_id="bilbao", altitude_m=1000, provenance={},
+                      ))
+    result = assess(request)
+    if expected is None:
+        assert result.trace.non_applicable_findings[0].requirement_id == "R1"
+        assert "R1" not in result.reporting_data.requirements
+    else:
+        assert get(result).status == expected
+    assert get(result, "reported_condition").status == "compatible"
+    assert [row.status for row in result.original_findings] == (["incompatible"] if notes else [])
+
+
+@pytest.mark.parametrize(("applicability", "status", "rejected"), [
+    ("not_applicable", None, True),
+    ("uncertain", "not_confirmed", True),
+    ("applicable", "not_confirmed", False),
+])
+def test_reported_condition_revision_must_remain_applicable(monkeypatch, applicability, status, rejected):
+    def contextual(context):
+        raw = response(context)
+        raw["deterministic_revisions"] = [{
+            "requirement_id": "reported_condition", "applicability": applicability, "status": status,
+            "reason": "The notes report a fault.", "evidence": ["form:equipment_notes"],
+        }]
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    result = assess(inputs([requirement()], equipment_notes="The equipment has a fault."))
+    finding = get(result, "reported_condition")
+    assert (finding.applicability, finding.status) == ("applicable", "not_confirmed")
+    assert not result.trace.non_applicable_findings
+    assert [original.status for original in result.original_findings] == ["compatible"]
+    assert [diagnostic.reason for diagnostic in result.diagnostics] == (
+        ["Reported equipment condition must remain applicable"] if rejected else []
+    )
+
+
+def test_excluded_sources_are_kept_only_in_trace(monkeypatch):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0].update(applicability="not_applicable", status=None)
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    record = requirement(subject="heater", evidence=[{"document_id": "D2", "page": 1, "quote": "Heater."}])
+    request = inputs([record, requirement()])
+    sources = tuple(DocumentSource(document_id=key, title=key, title_type="descriptive", evidence=[])
+                    for key in ("D1", "D2"))
+    request = replace(request, extraction=replace(request.extraction, sources=sources),
+                      document_urls=(("D1", "https://example.com/1"), ("D2", "https://example.com/2")))
+    result = assess(request)
+    assert [source.document_id for source in result.reporting_data.sources] == ["D1"]
+    assert [source.document_id for source in result.trace.sources] == ["D2"]
+    assert result.trace.document_urls == (("D2", "https://example.com/2"),)
+    assert result.trace.assignments["R1"].members == ("R1",)
+
+
+def test_contextual_diagnostic_preserves_safe_worker_cause(monkeypatch):
+    from backend.integrations.temporary_process import SafeWorkerError
+
+    def fail(_):
+        raise SafeWorkerError("OpenAI API returned HTTP 429.")
+
+    monkeypatch.setattr(contextual_evaluation, "count_input_tokens", fail)
+    result = assess(inputs([requirement(subject="heater")]))
+    diagnostic, = result.diagnostics
+    assert (diagnostic.section, diagnostic.reason, diagnostic.cause) == (
+        "response", "token_count_failed", "OpenAI API returned HTTP 429.",
+    )
+    assert result.reporting_data.outcome == "Something went wrong"
+
+
 def test_duplicate_complementary_evidence_merges_only_returned_references(monkeypatch):
     def contextual(context):
         raw = response(context)
@@ -313,16 +532,49 @@ def test_duplicate_complementary_evidence_merges_only_returned_references(monkey
     assert get(result).evidence == ("doc:R1:0", "form:frequency", "form:facility_notes")
 
 
-def test_alternative_cannot_cite_only_a_different_option(monkeypatch):
+@pytest.mark.parametrize(("evidence", "reason"), [
+    (["doc:R1:0", "doc:R3:0"], None),
+    (["doc:R2:0", "doc:R3:0"], "Missing evidence for the selected option"),
+    (["doc:R3:0"], "Missing documentary evidence for the assignment"),
+])
+def test_alternative_requires_selected_option_evidence(monkeypatch, evidence, reason):
     def contextual(context):
         raw = response(context)
-        raw["evaluations"][0].update(status="compatible", compatible_option="A", evidence=["doc:R2:0"])
+        group = next(row for row in raw["evaluations"] if row["requirement_id"] == "G")
+        group.update(status="compatible", compatible_option="A", evidence=evidence)
         return raw
     monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
     records = [requirement(alternative_group="G", alternative_option=key) for key in ("A", "B")]
-    result = assess(inputs(records))
-    assert get(result, "G").synthetic
-    assert result.diagnostics[0].reason == "Missing evidence for the selected option"
+    result = assess(inputs([*records, requirement(subject="heater")]))
+    finding = get(result, "G")
+    if reason is None:
+        assert not result.diagnostics
+        assert finding.evidence == tuple(evidence)
+    else:
+        assert finding.synthetic
+        assert result.diagnostics[0].reason == reason
+
+
+@pytest.mark.parametrize(("reference", "reason"), [
+    ("doc:R2:0", None),
+    ("doc:R2:1", "Unknown evidence reference"),
+    ("doc:R99:0", "Unknown evidence reference"),
+])
+def test_contextual_evaluation_accepts_only_existing_supplemental_evidence(monkeypatch, reference, reason):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0]["evidence"] = ["doc:R1:0", reference]
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    result = assess(inputs([requirement(subject="heater"), requirement()]))
+    finding = get(result)
+    if reason is None:
+        assert not result.diagnostics
+        assert finding.evidence == ("doc:R1:0", reference)
+    else:
+        assert finding.synthetic
+        assert result.diagnostics[0].reason == reason
 
 
 def test_rejected_documentary_conflict_does_not_change_routing(monkeypatch):
@@ -414,7 +666,7 @@ def test_reported_condition_does_not_establish_sufficiency(condition, status):
 
 
 @pytest.mark.parametrize(("applicability", "obligation"), [
-    ("not_applicable", "required"), ("applicable", "informative"),
+    ("not_applicable", "required"), ("applicable", "informative"), ("applicable", "required"),
 ])
 def test_null_status_does_not_count_toward_sufficiency(monkeypatch, applicability, obligation):
     def contextual(context):
@@ -427,6 +679,42 @@ def test_null_status_does_not_count_toward_sufficiency(monkeypatch, applicabilit
     assert result.reporting_data.outcome == "Unable to assess"
     assert [item.requirement_id for item in result.reporting_data.findings] == ["reported_condition"]
     assert ("R1" in result.reporting_data.requirements) == (applicability == "applicable")
+    warnings = result.reporting_data.mandatory_warnings
+    if applicability == "applicable" and obligation == "required":
+        assert len(warnings) == 1
+        assert warnings[0].requirement_id == "R1"
+        assert warnings[0].status is None
+        assert warnings[0].evidence == ("doc:R1:0",)
+        assert "doc:R1:0" in result.reporting_data.evidence
+        assert result.reporting_data.requirements["R1"].obligation == "required"
+    else:
+        assert not warnings
+
+
+@pytest.mark.parametrize(("metadata", "accepted"), [
+    ({}, True),
+    ({"obligation": "recommended"}, False),
+    ({"conflict_group": "C1"}, False),
+    ({"alternative_group": "G1", "alternative_option": "A"}, False),
+])
+def test_mandatory_warning_does_not_count_as_a_compatibility_state(monkeypatch, metadata, accepted):
+    def contextual(context):
+        raw = response(context)
+        raw["evaluations"][0].update(applicability="applicable", status=None)
+        return raw
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    record = requirement(subject="heater", **metadata)
+    result = assess(inputs([record, requirement()]))
+    reporting = result.reporting_data
+    assert get(result, "R2").status == "compatible"
+    if accepted:
+        assert reporting.outcome == "No incompatibilities identified"
+        assert [item.requirement_id for item in reporting.mandatory_warnings] == ["R1"]
+        assert all(item.requirement_id != "R1" for item in reporting.findings)
+    else:
+        assert reporting.outcome == "Further assessment required"
+        assert not reporting.mandatory_warnings
 
 
 def test_reporting_receives_only_visible_and_matched_data(monkeypatch):
@@ -465,13 +753,13 @@ def test_admitted_contextual_request_is_sent_once(monkeypatch, generation):
         if generation == "truncated":
             return {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
         return {"status": "completed", "output": [{"type": "message", "content": [
-            {"type": "output_text", "text": '{"evaluations":[],"contradictions":[]}'},
+            {"type": "output_text", "text": '{"evaluations":[],"deterministic_revisions":[]}'},
         ]}]}
 
     monkeypatch.setattr(contextual_evaluation, "count_input_tokens", count)
     monkeypatch.setattr(contextual_evaluation, "run_timed", dispatch)
     if generation == "valid":
-        assert contextual_evaluation.evaluate({}) == {"evaluations": [], "contradictions": []}
+        assert contextual_evaluation.evaluate({}) == {"evaluations": [], "deterministic_revisions": []}
     else:
         with pytest.raises(contextual_evaluation.ContextualFailure):
             contextual_evaluation.evaluate({})

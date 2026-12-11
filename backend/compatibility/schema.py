@@ -99,17 +99,18 @@ class Evaluation(_Record):
     compatible_option: Nonblank | None
 
 
-class Contradiction(_Record):
-    """Represent a contradiction between user answers affecting a deterministic evaluation."""
+class DeterministicRevision(_Record):
     requirement_id: Nonblank
+    applicability: Applicability
+    status: Status | None
     reason: Nonblank
     evidence: list[Nonblank]
 
 
 class ContextualResponse(_Record):
-    """Store contextual evaluation results and identified contradictions."""
+    """Represent the structured response from the contextual evaluator."""
     evaluations: list[Evaluation]
-    contradictions: list[Contradiction]
+    deterministic_revisions: list[DeterministicRevision]
 
 
 @dataclass(frozen=True)
@@ -146,13 +147,27 @@ class ReportingData:
     sources: tuple[DocumentSource, ...]
     document_urls: tuple[tuple[str, str], ...]
     categories: dict[str, tuple[Category, ...]]
+    mandatory_warnings: tuple[Finding, ...] = ()
+
+
+@dataclass(frozen=True)
+class AssessmentTrace:
+    """Keep internal evidence and associations out of the report payload."""
+
+    non_applicable_findings: tuple[Finding, ...]
+    requirements: dict[str, TechnicalRequirement]
+    assignments: dict[str, Assignment]
+    evidence: dict[str, object]
+    sources: tuple[DocumentSource, ...]
+    document_urls: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
 class ContextualDiagnostic:
-    section: Literal["response", "evaluations", "contradictions"]
+    section: Literal["response", "evaluations", "deterministic_revisions"]
     requirement_id: str | None
     reason: str
+    cause: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,3 +177,4 @@ class AssessmentResult:
     original_findings: tuple[Finding, ...]
     extraction_diagnostics: tuple[ValidationDiagnostic, ...]
     retrieval_diagnostics: tuple[str, ...]
+    trace: AssessmentTrace

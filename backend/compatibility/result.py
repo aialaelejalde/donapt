@@ -11,6 +11,7 @@ def summarize(findings, assignments, requirements, limitations, technical_failur
         and finding.status is not None
         and finding.applicability != "not_applicable"
         and any(requirements[key].value != "unknown" and requirements[key].evidence
+                and requirements[key].obligation != "informative"
                 for key in assignments[finding.requirement_id].members)
         for finding in findings if finding.requirement_id in assignments
     )

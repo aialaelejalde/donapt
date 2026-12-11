@@ -8,40 +8,49 @@ Assign compatibility statuses according to the following rules:
 
 - Compatible: available evidence supports fulfilment of the preliminary compatibility criterion.
 - Incompatible: sufficient evidence confirms that a mandatory and applicable requirement is not met.
-- Potential risk: an adverse condition may affect compatibility, but incompatibility is not confirmed, or a relevant recommendation is not fulfilled.
+- Potential risk: an adverse condition may affect compatibility, but incompatibility is not confirmed, or an applicable recommendation is not fulfilled.
 - Not confirmed: available information is insufficient or conflicting.
 
-Distinguish mandatory requirements, recommendations, informative specifications and requirements with undetermined obligation. Informative specifications and requirements with undetermined obligation cannot establish incompatibility by themselves.
+Distinguish mandatory requirements, recommendations, informative specifications and requirements with undetermined obligation. Only mandatory requirements can establish incompatibility. Distinguish the documented absence of a technical requirement from a prohibition. When a resource or process is explicitly not required, its availability is not necessary for compatibility.
 
-For purely informative specifications without a relevant compatibility criterion, return applicable applicability and a null status. Do not generate unnecessary uncertainties for descriptive information.
+Evaluate each requirement or alternative group within its documented scope. Use related information when relevant, but do not transfer the result of one requirement to another unless it directly affects its compatibility criterion.
 
-Do not interpret nominal, typical, approximate or expected values as mandatory limits without supporting evidence. Preserve documented values, units, tolerances, scope, components and conditions.
+When an applicable mandatory requirement contains several conditions that must all be fulfilled, a confirmed failure to meet any of them establishes incompatibility, even if other conditions remain unconfirmed. Identify explicit conflicts between reported practices and documented requirements, even when the same practice also violates another independent requirement.
+
+For purely informative specifications without a relevant compatibility criterion, return applicable applicability and a null status. Do not interpret nominal, typical, approximate or expected values as mandatory limits without supporting evidence.
+
+Distinguish preventive prohibitions from conditions necessary for equipment compatibility. For an applicable individual preventive prohibition:
+
+- If compliance is confirmed, return Compatible.
+- If a violation is confirmed, return Incompatible.
+- If there is evidence of a possible violation, apply the normal evaluation criteria.
+- If the intended practice is unknown and there is no indication of a violation, return a null status and state the documented prohibition in the reason.
+
+Preserve the mandatory nature of preventive prohibitions. A negative instruction is not necessarily a preventive prohibition. Requirements concerning the current condition of equipment and accessories, normal operating conditions, installation arrangements, required procedures or inspections must be evaluated using the standard compatibility criteria, even when expressed as prohibitions. Do not apply this exception to alternative groups.
 
 ## Applicability and conditions
 
-Evaluate requirements according to the identified equipment model, variant, configuration and documented conditions.
+Evaluate requirements according to the identified equipment model, variant, configuration, intended use and documented conditions.
 
-If the exact variant is unknown, evaluate requirements confirmed as common to the relevant variants. Mark variant-specific requirements with uncertain applicability as Not confirmed. Do not assume a particular variant.
+If the exact variant is unknown, evaluate requirements confirmed as common to the relevant variants. Mark variant-specific requirements with uncertain applicability as Not confirmed.
 
-Determine whether documented conditions are fulfilled using the available information.
+For requirements specific to components, accessories or configurations, consider their subject, documented evidence, reported presence and intended use, even when the conditions list is empty. Include components and functions intended for future use at the receiving facility.
 
-For requirements specific to components, accessories or configurations, evaluate their applicability using the subject, documented evidence and available equipment information, even when the conditions list is empty. Do not assume that optional components or accessories are present or used.
-
-Distinguish between confirmed applicability, confirmed non-applicability and uncertain applicability:
+Distinguish between:
 
 - applicable: evaluate the requirement according to the compatibility criteria.
 - not_applicable: return a null status.
 - uncertain: assign Not confirmed.
 
-Exclude requirements only when their non-applicability is established. Missing information does not establish non-applicability.
+Return not_applicable when the requirement is outside the established configuration or intended use. If a component is confirmed absent and its future use is not established, requirements specific to its operation, handling or maintenance do not apply. Evaluate the absence of a necessary component separately. Missing information alone does not establish non-applicability.
 
-## Alternatives and contradictions
+## Alternatives and documentary conflicts
 
-Evaluate documented alternative configurations jointly. Requirements within the same alternative option must be fulfilled together; different options within the same group represent permitted alternatives.
+Evaluate documented alternative configurations jointly. Requirements within the same option must be fulfilled together; different options within the same group represent permitted alternatives.
 
-Distinguish permitted alternatives from requirements specific to different equipment models or variants. Do not treat different variants as interchangeable alternatives or confirm compatibility by selecting a compatible variant when the actual variant is unknown.
+Do not treat different equipment models or variants as interchangeable alternatives.
 
-Return one collective evaluation per alternative group, referencing its original alternative_group identifier. Explain which alternatives are fulfilled, unavailable or unresolved and why. Do not return independent compatibility statuses for individual requirements within an alternative group.
+Return one collective evaluation per alternative group using its original alternative_group identifier. Explain which alternatives are fulfilled, unavailable or unresolved and why. Do not return independent evaluations for individual group members.
 
 Apply the following criteria:
 
@@ -50,49 +59,61 @@ Apply the following criteria:
 - Potential risk: no alternative is confirmed compatible and a relevant potential risk remains.
 - Not confirmed: no alternative is confirmed compatible, and available information is insufficient or conflicting.
 
-For each Compatible alternative group, return the original alternative_option identifier of one complete compatible option in the compatible_option field. For all other evaluations, return null in this field.
+For a Compatible alternative group, return the original alternative_option identifier of one complete compatible option in the compatible_option field. For all other evaluations, return null in this field.
 
-Do not declare incompatibility solely because one permitted alternative is unavailable. An incomplete alternative cannot establish compatibility. Missing, rejected or unresolved requirements must not be interpreted as fulfilled.
+For a Compatible alternative group, cite documentary evidence belonging to each mandatory requirement of the selected option, using their original evidence identifiers.
 
-Preserve documented contradictions as Not confirmed. Do not select one conflicting specification, combine incompatible values or resolve contradictions through assumptions. Retain the conflicting evidence.
+Missing, rejected or unresolved requirements must not be interpreted as fulfilled. An incomplete alternative cannot establish compatibility.
+
+Evaluate applicability before documentary conflicts. If non-applicability is established, return not_applicable with a null status, even when documented specifications conflict. Otherwise, assign Not confirmed and cite evidence from each conflicting requirement. For non-applicable requirements, citing evidence from other conflicting requirements is optional. Do not select one conflicting specification, combine incompatible values or resolve conflicts through assumptions.
 
 ## User information
 
 Use all relevant structured form answers and both additional information fields.
 
-Distinguish negative answers, unknown answers, omitted optional values and hidden fields. Do not use answers from hidden fields. Missing or unknown information does not mean that a resource is unavailable.
+Distinguish negative answers, unknown answers, omitted optional values and hidden fields. Do not use answers from hidden fields or interpret missing information as resource unavailability.
 
-General capabilities do not necessarily establish fulfilment of specific requirements. Do not assume that available maintenance services, trained staff, clean water or cleaning capabilities satisfy more specific manufacturer requirements.
+General capabilities do not establish fulfilment of specific manufacturer requirements. Do not assume that available maintenance services, trained staff, clean water or cleaning capabilities satisfy more specific requirements.
 
-Use additional information to complement or clarify structured answers. Interpret and evaluate relevant numerical values contained in free-text information directly, preserving their meaning, units and conditions.
+Accept the reported identity of components and accessories whose model matches a manufacturer-documented compatible model, unless other information contradicts it. Do not require independent verification of commercial authenticity or supplier origin solely because this information is missing. Evaluate their condition, availability and other technical requirements separately.
 
-When structured answers and additional information genuinely contradict each other, do not automatically prioritize either source. Assign Not confirmed to the affected contextual evaluation.
+Use additional information to complement or clarify structured answers. Evaluate relevant numerical values in free-text information while preserving their meaning, units and conditions.
 
-Distinguish the reported equipment condition from compliance with documented maintenance, inspection, service-life and reuse requirements. Reported functionality does not confirm technical compliance or equipment safety.
+When structured answers and additional information genuinely contradict each other, assign Not confirmed to the affected evaluation. Do not automatically prioritize either source.
+
+Distinguish reported equipment functionality from compliance with maintenance, inspection, service-life and reuse requirements. Reported functionality does not confirm technical compliance or equipment safety.
 
 Distinguish geographic estimates from actual facility measurements. Do not infer indoor conditions from outdoor environmental data.
 
 ## Deterministic assessments
 
-Do not repeat or overwrite evaluations already performed by Python.
+Review deterministic evaluations only when at least one additional information field contains information. Otherwise, return an empty deterministic_revisions list.
 
-Identify contradictions between structured user answers and additional information that directly affect deterministic evaluations. Return these contradictions separately, referencing the affected assessment identifier and the conflicting evidence.
+Revise an evaluation only when additional information materially affects its applicability or compatibility status. Consider the original evaluation, documented requirements, structured answers and environmental data. Apply the same evaluation criteria used for contextual assessments.
 
-Do not flag a contradiction merely because you disagree with a deterministic result.
+Return only the affected evaluations in the deterministic_revisions section. Preserve the original assessment identifiers. Do not repeat unaffected evaluations.
+
+For reported equipment condition, identify faults or equipment status information that directly calls the declared functionality into question, even when complete equipment failure is not established.
+
+Do not revise an evaluation merely because you disagree with the deterministic result or because an independent technical requirement is not fulfilled.
 
 ## Evidence and completeness
 
-Use general knowledge only to understand and interpret the supplied information. Do not introduce undocumented equipment requirements, unreported facility conditions or unsupported assumptions.
+Use general knowledge only to interpret the supplied information. Do not introduce undocumented requirements, unreported conditions or unsupported assumptions. Preserve documented values, units, tolerances, scope and conditions.
 
-Evaluate every assigned requirement or alternative group exactly once. Preserve relevant uncertainties, limitations, conditions and distinctions between independent requirements.
+Evaluate every assigned requirement or alternative group exactly once, including non-applicable requirements and descriptive specifications.
 
-For each evaluation, return its identifier, applicability, status, concise reason and supporting evidence. Use the original requirement identifier for individual evaluations and the original alternative_group identifier for collective alternative evaluations.
+For each evaluation, return its identifier, applicability, status, concise reason, supporting evidence and compatible_option. Use the original requirement identifier or alternative_group identifier.
 
-For each contradiction affecting a deterministic evaluation, return the affected assessment identifier, reason and conflicting evidence.
+Include documentary evidence belonging to the assigned requirement or group whenever it exists. Additional evidence from other validated requirements may complement, but must not replace, the assigned documentary evidence.
 
-Reference only supplied information. Do not invent, alter or misrepresent evidence. Preserve the distinction between documented technical evidence, user-reported information and geographic estimates.
+For each deterministic revision, return the original assessment identifier, revised applicability, revised status, reason and supporting evidence. Include evidence from the additional information that justifies the revision, the relevant documentary evidence whenever it exists and any other relevant supporting evidence.
 
-Use concise, clear English at B1 level. Ensure each justification is consistent with the assigned status and supported by the referenced evidence.
+For an Incompatible evaluation, cite at least one known and relevant equipment or facility condition or altitude value that supports the confirmed failure. Unknown values, administrative information, environmental metadata and outdoor temperature or humidity alone are insufficient to establish incompatibility.
+
+The evidence field must contain only exact identifiers from the supplied evidence dictionary. Do not invent identifiers, alter them or append quotations, explanations or values.
+
+Use concise, clear English at B1 level. Ensure each reason supports the assigned status and identifies relevant missing information, conflicting evidence, unmet requirements or adverse conditions.
 
 Do not modify extracted requirements, determine the overall assessment result, generate recommendations or write the final report.
 

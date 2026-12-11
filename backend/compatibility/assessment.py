@@ -9,7 +9,7 @@ from dataclasses import asdict
 
 from backend.compatibility import contextual_evaluation, contextual_validation, direct_evaluation, result
 from backend.compatibility.schema import (
-    AssessmentInput, ReportingData, AssessmentResult, Assignment, ContextualDiagnostic, Finding,
+    AssessmentInput, AssessmentResult, AssessmentTrace, Assignment, ContextualDiagnostic, Finding, ReportingData,
 )
 from backend.technical_extraction.schema import Evidence
 
@@ -22,7 +22,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     form_refs = {key: f"form:{key}" for key, value in answers.items()
                  if value is not None and (not isinstance(value, str) or value.strip())}
     evidence.update({ref: answers[key] for key, ref in form_refs.items()})
-    has_notes = bool({"equipment_notes", "facility_notes"} & form_refs.keys())
+    has_notes = bool(contextual_validation.NOTE_REFS & evidence.keys())
     environment = inputs.environment
     if environment is not None and environment.locality_id != inputs.locality_id:
         environment = None
@@ -87,7 +87,8 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
         except (ValueError, RuntimeError, OSError) as error:
             findings += tuple(contextual_validation.unconfirmed_finding(item) for item in pending.values())
             code = error.code if isinstance(error, contextual_evaluation.ContextualFailure) else type(error).__name__
-            diagnostics = (ContextualDiagnostic("response", None, code),)
+            cause = error.cause if isinstance(error, contextual_evaluation.ContextualFailure) else None
+            diagnostics = (ContextualDiagnostic("response", None, code, cause),)
             technical_failure = unidentified = True
         else:
             findings, diagnostics, originals, unidentified = contextual_validation.validate_response(
@@ -100,7 +101,9 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     outcome = result.summarize(findings, assignments, requirements, limitations, technical_failure)
     reporting_data = _prepare_reporting_data(inputs, requirements, assignments, evidence, answers, environment,
                              findings, outcome, limitations, condition_id)
-    return AssessmentResult(reporting_data, diagnostics, originals, extraction.diagnostics, extraction.retrieval_diagnostics)
+    trace = _prepare_trace(inputs, requirements, assignments, evidence, findings, originals)
+    return AssessmentResult(reporting_data, diagnostics, originals, extraction.diagnostics,
+                            extraction.retrieval_diagnostics, trace)
 
 
 def _index(extracted_requirements):
@@ -137,7 +140,13 @@ def _prepare_reporting_data(inputs, requirements, assignments, evidence, answers
     }
     categories[condition_id] = ("equipment_condition_and_service_life",)
     report_findings = tuple(finding for finding in findings if finding.status is not None)
-    used_refs = dict.fromkeys(ref for finding in report_findings for ref in finding.evidence)
+    warnings = tuple(
+        finding for finding in findings
+        if finding.applicability == "applicable" and finding.status is None
+        and finding.requirement_id in requirements
+        and requirements[finding.requirement_id].obligation == "required"
+    )
+    used_refs = dict.fromkeys(ref for finding in (*report_findings, *warnings) for ref in finding.evidence)
     report_evidence = {ref: evidence[ref] for ref in used_refs}
     used_sources = {item.document_id for item in report_evidence.values() if isinstance(item, Evidence)}
     equipment = inputs.extraction.equipment
@@ -148,5 +157,29 @@ def _prepare_reporting_data(inputs, requirements, assignments, evidence, answers
     return ReportingData(
         outcome, report_findings, limitations, inputs.manufacturer, inputs.model, inputs.variant_status,
         inputs.locality_id, answers, environment, equipment, report_requirements, report_assignments,
-        report_evidence, sources, document_urls, categories,
+        report_evidence, sources, document_urls, categories, mandatory_warnings=warnings,
+    )
+
+
+def _prepare_trace(inputs, requirements, assignments, evidence, findings, originals):
+    """Collect and preserve assessment data for internal traceability."""
+    excluded = tuple(finding for finding in findings if finding.applicability == "not_applicable")
+    traced_ids = {finding.requirement_id for finding in (*excluded, *originals)}
+    traced_requirements = {key for key, requirement in requirements.items() if requirement.conflict_group is not None}
+    traced_assignments = {
+        key: item for key, item in assignments.items()
+        if key in traced_ids or traced_requirements.intersection(item.members)
+    }
+    traced_requirements.update(key for item in traced_assignments.values() for key in item.members)
+    refs = dict.fromkeys(ref for finding in (*excluded, *originals) for ref in finding.evidence)
+    for key, item in requirements.items():
+        if key in traced_requirements:
+            refs.update(dict.fromkeys(f"doc:{key}:{i}" for i in range(len(item.evidence))))
+    trace_evidence = {ref: evidence[ref] for ref in refs}
+    source_ids = {item.document_id for item in trace_evidence.values() if isinstance(item, Evidence)}
+    return AssessmentTrace(
+        excluded, {key: item for key, item in requirements.items() if key in traced_requirements},
+        traced_assignments, trace_evidence,
+        tuple(source for source in inputs.extraction.sources if source.document_id in source_ids),
+        tuple((key, url) for key, url in inputs.document_urls if key in source_ids),
     )

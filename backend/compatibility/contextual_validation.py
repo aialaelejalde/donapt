@@ -9,7 +9,9 @@ from dataclasses import replace
 
 from pydantic import ValidationError
 
-from backend.compatibility.schema import ContextualDiagnostic, Contradiction, Evaluation, Finding
+from backend.compatibility.schema import ContextualDiagnostic, DeterministicRevision, Evaluation, Finding
+
+NOTE_REFS = frozenset({"form:equipment_notes", "form:facility_notes"})
 
 
 def unconfirmed_finding(assignment):
@@ -23,14 +25,14 @@ def validate_response(raw, pending, deterministic, requirements, evidence, incom
     """Review each section independently so a bad section cannot erase a valid one."""
     diagnostics = []
     response = raw if isinstance(raw, dict) else {}
-    if response.keys() - {"evaluations", "contradictions"}:
+    if response.keys() - {"evaluations", "deterministic_revisions"}:
         diagnostics.append(ContextualDiagnostic("response", None, "Unexpected response fields"))
 
     findings = _validate_evaluations(
         response.get("evaluations"), pending, requirements, evidence, incomplete, diagnostics,
     )
-    corrected, originals, unidentified = _validate_contradictions(
-        response.get("contradictions"), deterministic, evidence, diagnostics,
+    corrected, originals, unidentified = _validate_revisions(
+        response.get("deterministic_revisions"), deterministic, requirements, evidence, diagnostics,
     )
     return (*findings, *corrected), tuple(diagnostics), originals, unidentified
 
@@ -48,7 +50,7 @@ def _validate_evaluations(rows, pending, requirements, evidence, incomplete, dia
     for key, item in requirements.items():
         if item.conflict_group is not None:
             conflict_groups[item.conflict_group].append(key)
-    shared = {key for key in evidence if key.startswith(("form:", "geo:"))}
+    known = _known_conditions(evidence)
     accepted = defaultdict(list)
     rejected = set()
     for row in rows:
@@ -57,7 +59,7 @@ def _validate_evaluations(rows, pending, requirements, evidence, incomplete, dia
             item = Evaluation.model_validate(row)
             if key not in pending:
                 raise ValueError("ID is not assigned for contextual evaluation")
-            _check_evaluation(item, pending[key], requirements, documentary, conflict_groups, shared, incomplete)
+            _check_evaluation(item, pending[key], requirements, documentary, conflict_groups, evidence, known, incomplete)
         except (ValidationError, ValueError) as error:
             diagnostics.append(ContextualDiagnostic("evaluations", key, _rejection_reason(error)))
             rejected.add(key)
@@ -81,41 +83,40 @@ def _validate_evaluations(rows, pending, requirements, evidence, incomplete, dia
     return tuple(findings)
 
 
-def _check_evaluation(item, assignment, requirements, documentary, conflict_groups, shared, incomplete):
+def _check_evaluation(item, assignment, requirements, documentary, conflict_groups, evidence, known, incomplete):
     members = [requirements[key] for key in assignment.members]
     conflict_members = {
         key for member in members if member.conflict_group is not None
         for key in conflict_groups[member.conflict_group]
     }
-    allowed_documents = set().union(*(documentary[key] for key in (*assignment.members, *conflict_members)))
+    assignment_documents = set().union(*(documentary[key] for key in assignment.members))
     refs = set(item.evidence)
-    if not refs <= allowed_documents | shared:
-        raise ValueError("Evidence reference is unknown or outside the assignment")
-    if allowed_documents and not refs & allowed_documents:
+    if not refs <= evidence.keys():
+        raise ValueError("Unknown evidence reference")
+    if assignment_documents and not refs & assignment_documents:
         raise ValueError("Missing documentary evidence for the assignment")
-    if item.applicability == "not_applicable" and (item.status is not None or not refs):
-        raise ValueError("Non-applicable evaluation needs evidence and no status")
-    if item.applicability == "uncertain" and item.status != "not_confirmed":
-        raise ValueError("Uncertain applicability requires Not confirmed")
-    if item.applicability == "applicable" and item.status is None and not all(
-        member.obligation == "informative" for member in members
-    ):
-        raise ValueError("Null status requires descriptive specifications")
-    if item.status in {"compatible", "incompatible", "potential_risk"} and not refs:
-        raise ValueError("Conclusive evaluation lacks evidence")
+    _check_state(item)
+    if conflict_members and item.applicability != "not_applicable" and item.status != "compatible":
+        if any(not refs & documentary[key] for key in conflict_members):
+            raise ValueError("A documentary conflict requires evidence for each member")
+        if item.status != "not_confirmed":
+            raise ValueError("An applicable or uncertain documentary conflict requires Not confirmed")
+    if item.applicability == "applicable" and item.status is None:
+        warning = (assignment.alternative_group is None and not conflict_members
+                   and members[0].obligation == "required" and bool(assignment_documents))
+        if not warning and not all(member.obligation == "informative" for member in members):
+            raise ValueError("Null status requires descriptive specifications or an individual mandatory warning")
     if item.status == "incompatible":
         if not any(member.obligation == "required" for member in members):
             raise ValueError("Incompatible requires a mandatory requirement")
-        if not refs & shared:
-            raise ValueError("Incompatible lacks facility or equipment evidence")
+        if not refs & known:
+            raise ValueError("Incompatible lacks evidence of a known facility or equipment condition")
 
     if assignment.alternative_group is None:
         if item.compatible_option is not None:
             raise ValueError("An individual evaluation cannot select an option")
-        if conflict_members and (
-            item.status != "not_confirmed" or any(not refs & documentary[key] for key in conflict_members)
-        ):
-            raise ValueError("A documentary conflict requires Not confirmed and evidence for each member")
+        if conflict_members and item.status == "compatible":
+            raise ValueError("An applicable documentary conflict requires Not confirmed")
         return
 
     group = assignment.alternative_group
@@ -128,6 +129,8 @@ def _check_evaluation(item, assignment, requirements, documentary, conflict_grou
             raise ValueError("Selected option contains a documentary conflict")
         if not any(refs & documentary[key] for key in selected):
             raise ValueError("Missing evidence for the selected option")
+        if any(not refs & documentary[key] for key in selected if requirements[key].obligation == "required"):
+            raise ValueError("Missing documentary evidence for a mandatory requirement of the selected option")
     elif item.compatible_option is not None:
         raise ValueError("Only a compatible group can select an option")
     if item.status == "incompatible":
@@ -141,31 +144,72 @@ def _check_evaluation(item, assignment, requirements, documentary, conflict_grou
             raise ValueError("Not all alternatives have evidence of a mandatory requirement that can be assessed")
 
 
-def _validate_contradictions(rows, deterministic, evidence, diagnostics):
+def _check_state(item):
+    if item.applicability == "not_applicable" and (item.status is not None or not item.evidence):
+        raise ValueError("Non-applicable evaluation needs evidence and no status")
+    if item.applicability == "uncertain" and item.status != "not_confirmed":
+        raise ValueError("Uncertain applicability requires Not confirmed")
+    if item.status in {"compatible", "incompatible", "potential_risk"} and not item.evidence:
+        raise ValueError("Conclusive evaluation lacks evidence")
+
+
+def _known_conditions(evidence):
+    return {
+        key for key, value in evidence.items()
+        if key == "geo:altitude_m" or (
+            key.startswith("form:") and key not in {"form:country", "form:locality"}
+            and value not in (None, "", "unknown", "used_unknown_functionality")
+        )
+    }
+
+
+def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics):
+    notes = NOTE_REFS & evidence.keys()
+    section = "deterministic_revisions"
     if not isinstance(rows, list):
-        diagnostics.append(ContextualDiagnostic("contradictions", None, "Expected a contradictions list"))
-        return tuple(deterministic.values()), (), True
+        diagnostics.append(ContextualDiagnostic(section, None, "Expected a deterministic revisions list"))
+        return tuple(deterministic.values()), (), bool(notes)
+    if not notes:
+        if rows:
+            diagnostics.append(ContextualDiagnostic(section, None, "Deterministic revisions require notes"))
+        return tuple(deterministic.values()), (), False
 
     accepted = defaultdict(list)
     affected = set()
     unidentified = False
+    known = _known_conditions(evidence)
     for row in rows:
         key = _reference_id(row)
         try:
-            item = Contradiction.model_validate(row)
+            item = DeterministicRevision.model_validate(row)
             if key not in deterministic:
                 raise ValueError("ID is not a deterministic finding")
+            requirement = requirements.get(key)
+            if requirement is None and item.applicability != "applicable":
+                raise ValueError("Reported equipment condition must remain applicable")
+            if requirement is not None and requirement.value == "unknown":
+                diagnostics.append(ContextualDiagnostic(section, key, "Undocumented requirements cannot be revised"))
+                continue
             original = deterministic[key]
             refs = set(item.evidence)
-            notes = refs & {"form:equipment_notes", "form:facility_notes"}
-            fields = refs & set(original.evidence)
             if not refs <= evidence.keys():
                 raise ValueError("Unknown evidence reference")
-            if (not notes or not any(ref.startswith("form:") for ref in fields)
-                    or not refs <= set(original.evidence) | notes):
-                raise ValueError("Expected the affected form answer and the conflicting notes")
+            if not refs & notes:
+                raise ValueError("Missing evidence from additional information")
+            documentary = {f"doc:{key}:{i}" for i in range(len(requirement.evidence))} if requirement else set()
+            if documentary and not refs & documentary:
+                raise ValueError("Missing documentary evidence for the assignment")
+            _check_state(item)
+            mandatory = requirement is not None and requirement.obligation == "required"
+            if item.status == "incompatible" and (not mandatory or not refs & known):
+                raise ValueError("Incompatible requires a mandatory requirement and a known condition")
+            if item.applicability == "applicable" and item.status is None and not (mandatory and documentary):
+                raise ValueError("Null status requires an individual mandatory warning")
+            if (item.applicability, item.status) == (original.applicability, original.status):
+                diagnostics.append(ContextualDiagnostic(section, key, "The revision does not change the evaluation"))
+                continue
         except (ValidationError, ValueError) as error:
-            diagnostics.append(ContextualDiagnostic("contradictions", key, _rejection_reason(error)))
+            diagnostics.append(ContextualDiagnostic(section, key, _rejection_reason(error)))
             if key in deterministic:
                 affected.add(key)
             else:
@@ -176,18 +220,26 @@ def _validate_contradictions(rows, deterministic, evidence, diagnostics):
     findings = []
     originals = []
     for key, original in deterministic.items():
-        conflicts = accepted[key]
-        if not conflicts and key not in affected:
+        revisions = accepted[key]
+        if not revisions and key not in affected:
             findings.append(original)
             continue
         originals.append(original)
-        reasons = [item.reason for item in conflicts]
-        if key in affected:
-            reasons.append("A possible conflict with the additional information could not be checked for this finding.")
-        refs = (*original.evidence, *(ref for item in conflicts for ref in item.evidence))
+        signatures = {(item.applicability, item.status, item.reason) for item in revisions}
+        if len(signatures) > 1:
+            diagnostics.append(ContextualDiagnostic(section, key, "Conflicting deterministic revisions"))
+        if key in affected or len(signatures) != 1:
+            findings.append(replace(
+                original, status="not_confirmed",
+                reason="A possible conflict with the additional information could not be checked for this finding.",
+                evaluated_by="gpt",
+            ))
+            continue
+        item = revisions[0]
         findings.append(replace(
-            original, status="not_confirmed", reason=" ".join(dict.fromkeys(reasons)),
-            evidence=tuple(dict.fromkeys(refs)), evaluated_by="gpt",
+            original, applicability=item.applicability, status=item.status, reason=item.reason,
+            evidence=tuple(dict.fromkeys(ref for revision in revisions for ref in revision.evidence)),
+            evaluated_by="gpt",
         ))
     return tuple(findings), tuple(originals), unidentified
 
