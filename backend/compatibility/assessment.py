@@ -7,7 +7,7 @@ validate their results and determine the overall compatibility outcome.
 from collections import defaultdict
 from dataclasses import asdict
 
-from backend.compatibility import contextual_evaluation, result, rules, validation
+from backend.compatibility import contextual_evaluation, contextual_validation, direct_evaluation, result
 from backend.compatibility.schema import AssessmentInput, AssessmentResult, Assignment, Finding
 from backend.technical_extraction.schema import Evidence
 
@@ -27,7 +27,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     if environment is not None:
         evidence.update({f"geo:{key}": value for key, value in environment.model_dump().items()
                          if value is not None})
-    condition = rules.reported_condition(answers)
+    condition = direct_evaluation.reported_condition(answers)
     deterministic = {condition.requirement_id: condition}
     pending = {}
     for key, assignment in assignments.items():
@@ -39,7 +39,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
                                   "The specification is not documented in the available information.",
                                   tuple(f"doc:{key}:{i}" for i in range(len(item.evidence))), "python")
             elif inputs.variant_status != "unknown" or not item.models:
-                finding = rules.evaluate(key, requirements, answers, environment, blocked)
+                finding = direct_evaluation.evaluate(key, requirements, answers, environment, blocked)
         if finding is None:
             pending[key] = assignment
         else:
@@ -79,11 +79,11 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
         }
         try:
             raw = contextual_evaluation.evaluate(context)
-            findings, diagnostics = validation.validate_response(
+            findings, diagnostics = contextual_validation.validate_response(
                 raw, pending, deterministic, requirements, evidence, extraction.incomplete_options, blocked,
             )
         except (ValueError, RuntimeError, OSError) as error:
-            findings += tuple(validation.unavailable(item, requirements) for item in pending.values())
+            findings += tuple(contextual_validation.unconfirmed_finding(item, requirements) for item in pending.values())
             code = error.code if isinstance(error, contextual_evaluation.ContextualFailure) else type(error).__name__
             diagnostics = (f"contextual_failure:{code}",)
             technical_failure = True
@@ -104,7 +104,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
         key: tuple(dict.fromkeys(requirements[member].category for member in assignment.members))
         for key, assignment in assignments.items()
     }
-    categories[rules.REPORTED_CONDITION] = ("equipment_condition_and_service_life",)
+    categories[direct_evaluation.REPORTED_CONDITION] = ("equipment_condition_and_service_life",)
     return AssessmentResult(outcome, findings, limitations, diagnostics, inputs, requirements,
                             assignments, evidence, sources, categories)
 
@@ -115,7 +115,7 @@ def _index(extraction):
     requirements = {}
     evidence = {}
     group_names = {item.alternative_group for item in extraction.requirements}
-    reserved = group_names | {rules.REPORTED_CONDITION}
+    reserved = group_names | {direct_evaluation.REPORTED_CONDITION}
     assignments = {}
     for index, item in enumerate(extraction.requirements, 1):
         key = f"R{index}"

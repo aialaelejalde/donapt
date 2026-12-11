@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from backend.compatibility import contextual_evaluation
-from backend.compatibility.engine import assess
+from backend.compatibility.assessment import assess
 from backend.compatibility.schema import AssessmentInput, EnvironmentalData, ReviewedAnswers
 from backend.technical_extraction.schema import DocumentSource, EquipmentOverview, TechnicalRequirement
 from backend.technical_extraction.validation import ValidatedExtraction

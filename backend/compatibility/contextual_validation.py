@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from backend.compatibility.schema import Contradiction, Evaluation, Finding
 
 
-def unavailable(assignment, requirements):
+def unconfirmed_finding(assignment, requirements):
     """Create a Not confirmed finding for a missing or invalid evaluation."""
     return Finding(
         assignment.requirement_id, "uncertain", "not_confirmed",
@@ -38,7 +38,7 @@ def validate_response(raw, pending, deterministic, requirements, evidence, incom
             item = Evaluation.model_validate(row)
             assignment = pending[item.requirement_id]
             members = [requirements[key] for key in assignment.members]
-            allowed = shared | set(_documentary_refs(assignment, requirements))
+            allowed = shared | set(_documentary_references(assignment, requirements))
             if not set(item.evidence) <= allowed:
                 raise ValueError("Invalid evaluation evidence")
             if item.applicability == "not_applicable" and item.status is not None:
@@ -84,12 +84,12 @@ def validate_response(raw, pending, deterministic, requirements, evidence, incom
         signatures = {(item.applicability, item.status, item.reason, item.compatible_option) for item in rows}
         if len(signatures) != 1:
             diagnostics.append("conflicting_evaluations" if rows else "missing_evaluation")
-            findings.append(unavailable(assignment, requirements))
+            findings.append(unconfirmed_finding(assignment, requirements))
             continue
         item = rows[0]
         references = tuple(dict.fromkeys(ref for row in rows for ref in row.evidence))
         if item.applicability != "not_applicable":
-            references = tuple(dict.fromkeys((*references, *_documentary_refs(assignment, requirements))))
+            references = tuple(dict.fromkeys((*references, *_documentary_references(assignment, requirements))))
         findings.append(Finding(key, item.applicability, item.status, item.reason,
                                 references, "gpt", item.compatible_option))
 
@@ -123,7 +123,7 @@ def validate_response(raw, pending, deterministic, requirements, evidence, incom
     return tuple(findings), tuple(diagnostics)
 
 
-def _documentary_refs(assignment, requirements):
+def _documentary_references(assignment, requirements):
     """Return evidence references for the assigned requirements and related documentary contradictions."""
     members = set(assignment.members)
     groups = {requirements[key].conflict_group for key in members} - {None}
