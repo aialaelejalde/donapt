@@ -34,6 +34,7 @@ include = ["backend", "backend.*"]
 
 [tool.setuptools.package-data]
 backend = ["*/prompts/*.txt"]
+"backend.environmental_data" = ["countries.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
