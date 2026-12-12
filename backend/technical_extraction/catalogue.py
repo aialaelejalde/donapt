@@ -31,6 +31,7 @@ class Parameter:
     description: str
     quantity: Quantity | None = None
     choices: tuple[str, ...] = ()
+    public_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,67 +55,86 @@ PARAMETERS: dict[str, Parameter] = {
     # power supply
     "electricity_required": Parameter(
         "power_supply", "External electrical power supply required for normal equipment operation, including necessary battery charging.", choices=_YES_NO_CHOICES,
+        public_name="Electricity supply",
     ),
     "voltage": Parameter(
         "power_supply", "Voltage of the external electrical power supply.", "voltage",
+        public_name="Supply voltage",
     ),
     "frequency": Parameter(
         "power_supply", "Frequency of the external AC power supply.", "frequency",
+        public_name="Supply frequency",
     ),
     "current_type": Parameter(
         "power_supply", "Current type of the external electrical power supply.", choices=("AC", "DC", "both"),
+        public_name="Current type",
     ),
     # environmental conditions
     "operating_temperature": Parameter(
         "environmental_conditions", "Operating temperature", "temperature",
+        public_name="Operating temperature",
     ),
     "operating_humidity": Parameter(
         "environmental_conditions", "Operating relative humidity", "relative_humidity",
+        public_name="Operating relative humidity",
     ),
     "operating_altitude": Parameter(
         "environmental_conditions", "Operating altitude", "length",
+        public_name="Operating altitude",
     ),
     # infrastructure and installation
     "specific_installation_required": Parameter(
         "infrastructure_and_installation", "Specific infrastructure, mounting, connections or installation arrangements required at the receiving facility, excluding routine equipment preparation before use.", choices=_YES_NO_CHOICES,
+        public_name="Installation requirements",
     ),
     "water_supply_required": Parameter(
         "infrastructure_and_installation", "External water supply required for equipment operation, including water needed by applicable accessories, but excluding water used only for cleaning or reprocessing.", choices=_YES_NO_CHOICES,
+        public_name="Water supply",
     ),
     # accessories and consumables
     "accessories_required": Parameter(
         "accessories_and_consumables", "Accessories or additional components necessary for equipment operation or for a specific supported configuration.", choices=_YES_NO_CHOICES,
+        public_name="Accessories",
     ),
     "consumables_required": Parameter(
         "accessories_and_consumables", "Replaceable, disposable or depleted materials and components necessary for equipment operation or for a specific supported configuration.", choices=_YES_NO_CHOICES,
+        public_name="Consumables",
     ),
     # maintenance and spare parts
     "periodic_maintenance_required": Parameter(
         "maintenance_and_spare_parts", "Periodic maintenance requirement", choices=_YES_NO_CHOICES,
+        public_name="Periodic maintenance",
     ),
     "specialised_technician_required": Parameter(
         "maintenance_and_spare_parts", "Specialised technical personnel requirement", choices=_YES_NO_CHOICES,
+        public_name="Specialised technician",
     ),
     # cleaning and reprocessing
     "cleaning_required": Parameter(
         "cleaning_and_reprocessing", "Cleaning requirement", choices=_YES_NO_CHOICES,
+        public_name="Cleaning",
     ),
     "disinfection_required": Parameter(
         "cleaning_and_reprocessing", "Disinfection requirement", choices=_YES_NO_CHOICES,
+        public_name="Disinfection",
     ),
     "sterilisation_required": Parameter(
         "cleaning_and_reprocessing", "Sterilisation requirement", choices=_YES_NO_CHOICES,
+        public_name="Sterilization",
     ),
     # staff training
     "training_required": Parameter(
         "staff_training", "Specific training requirement", choices=_YES_NO_CHOICES,
+        public_name="Staff training",
     ),
     # equipment condition and service life
     "service_life": Parameter(
         "equipment_condition_and_service_life", "Declared equipment service life",
+        public_name="Service life",
     ),
     "pre_use_inspection_required": Parameter(
         "equipment_condition_and_service_life", "Inspection or verification before commissioning", choices=_YES_NO_CHOICES,
+        public_name="Pre-use inspection",
     ),
 }
 

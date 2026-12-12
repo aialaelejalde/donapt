@@ -142,7 +142,7 @@ def completed_output(response: dict) -> list[dict]:
     return output
 
 
-def read_output_json(output: list[dict]) -> object:
+def read_output_json(output: list[dict], *, reject_duplicate_keys: bool = False) -> object:
     """Extract and parse the structured JSON response."""
     parts = []
     for item in output:
@@ -160,6 +160,16 @@ def read_output_json(output: list[dict]) -> object:
                 raise ValueError("OpenAI did not return structured text.")
             parts.append(part["text"])
     try:
-        return json.loads("".join(parts))
+        return json.loads("".join(parts), object_pairs_hook=_unique_object if reject_duplicate_keys else None)
     except (ValueError, RecursionError):
         raise ValueError("Invalid OpenAI structured JSON.") from None
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate fields before constructing a JSON object."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field.")
+        result[key] = value
+    return result

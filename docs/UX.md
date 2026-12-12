@@ -1,6 +1,6 @@
 # Donapt — UX Design Specification
 
-**Version:** 1.0 — 4 December 2026 
+**Version:** 1.1 — 12 December 2026 
 **Status:** Approved UX decisions. 
 **Scope:** User flow, navigation, form behavior, assessment processing, report interaction, error handling, and final English interface text.
 
@@ -22,7 +22,8 @@ Welcome page → Medical equipment → Receiving facility → Review information
 
 - Keep entered information when the user moves between form steps or edits information from the review step.
 - Keep form information during the current interaction so the user can return to the review step after a stopped or failed assessment.
-- Remove temporary processing files and intermediate results after completion, cancellation, failure, or abandonment.
+- Keep the valid results of completed processing stages after a technical failure so the assessment can be retried.
+- Remove temporary processing files and intermediate results when they are no longer needed, or after completion, cancellation, or abandonment.
 - Keep the completed report available during the current report interaction for PDF download.
 - When the user confirms that they want to leave the assessment, clear its form and report data and stop any active processing.
 - Starting a new assessment clears the previous form and report data.
@@ -258,7 +259,7 @@ Show these required questions in order. Each uses Yes / No / I don't know.
 
 **Back:** Open Receiving facility with the existing answers.
 
-**Start assessment:** Start processing with the reviewed information, following Section 4.1.
+**Start assessment:** Start or resume processing with the reviewed information, following Sections 4.1 and 6.5.
 
 ## 4. Assessment processing
 
@@ -321,12 +322,12 @@ Display the report sections in this order:
 | Assessment summary | Overall result, a short explanation, important incompatibilities, risks, points to confirm, and the required report notice. |
 | Compatibility assessment | A separate card for each applicable technical category, with its individual requirements and results. |
 | Recommended actions | A plain list of specific checks or actions before shipping the equipment. |
-| Sources | The titles and links of the technical documents used in the assessment. |
+| Sources | The titles and links of the technical documents supporting the validated report input. |
 
 - Use the visual specifications for cards, technical data blocks, and status badges from `ui-design-spec.md`.
 - Display the Equipment overview grid in two columns when space permits and one column on narrow screens. Keep the description below it.
 - The Compatibility assessment heading is outside the individual category cards.
-- Show Download report in the heading area and New assessment after Sources, at the end of the report. Show each action only once. The actions are not fixed on screen.
+- Show Download report in the heading area and New assessment at the end of the report. Show each action only once. The actions are not fixed on screen.
 
 ### 5.2. Assessment summary and compatibility findings
 
@@ -365,15 +366,17 @@ Keep the technical categories in the following order, showing only those that ap
 
 - Show the list directly below the section heading, without introductory text.
 - Use plain list items. The user does not select, complete, or save individual actions.
+- Omit the Recommended actions section, including its heading, when there are no actions.
 
 **Sources**
 
 - Show document titles directly below the section heading, without introductory text.
-- Include only technical documents that provided validated information used in the assessment.
+- Include only technical documents that provided validated information used in the assessment and have a valid source URL.
+- If no documents meet these conditions, omit the entire Sources section, including its heading.
 - Show each verified document title as a link on its own line. Use the approved document and external-link icons.
 - Open document links in a new browser tab, keeping the report open. Use `noopener` for external links.
 - Do not display reference numbers, publisher or revision metadata, source page numbers, or individual citations within the public findings.
-- Do not list consulted but unused documents, rejected documents, legal notices, environmental data providers, or internal tools.
+- Do not list documents that did not support the report input, rejected documents, legal notices, environmental data providers, or internal tools.
 - Do not display the historical environmental data period or provider details in the report. The required report notice explains the geographic estimates.
 
 ### 5.4. PDF download
@@ -427,10 +430,10 @@ Show a separate screen when a technical error prevents the assessment from compl
 | Secondary action | Back to review |
 | Primary action | Try again |
 
-- Keep the entered form information.
+- Keep the entered form information and the valid results of completed processing stages.
 - Back to review opens Review information with the existing answers.
-- Try again starts a new assessment run from the beginning with the same form information.
-- Do not show internal error details or automatically retry.
+- Try again resumes processing according to Section 6.5.
+- Do not show internal error details or automatically restart the assessment.
 
 ### 6.3. Connection lost
 
@@ -443,10 +446,10 @@ If the internet connection is lost during assessment, show a separate screen. It
 | Secondary action | Back to review |
 | Primary action | Try again |
 
-- Keep the entered form information. Back to review opens Review information with the existing answers.
-- Try again starts processing from the beginning with the same form information when a connection is available.
-- Stop the previous run when possible. Before starting a new run, make sure that the previous run has ended. Prevent duplicate processing requests.
-- Clean up the partial processing data when safe. Do not reuse partial results.
+- Keep the entered form information and the valid results of completed processing stages. Back to review opens Review information with the existing answers.
+- Try again resumes processing according to Section 6.5 when a connection is available.
+- If the report has already been completed, open it instead of repeating the assessment.
+- Ensure that the previous processing attempt has ended before retrying. Prevent duplicate processing requests.
 - Do not reconnect to, resume, or restart the assessment automatically.
 
 ### 6.4. PDF generation or download error
@@ -461,8 +464,13 @@ If the internet connection is lost during assessment, show a separate screen. It
 
 ### 6.5. Retry rules
 
-- Retrying an assessment after a failure or cancellation always starts the processing workflow from the beginning. Keep the form answers, not the partial processing results.
-- Do not automatically retry an assessment. Prevent duplicate active runs and clear the previous run's intermediate data when safe.
+- After a technical failure or connection loss, keep the valid results of completed processing stages during the current assessment.
+- Retry processing from the failed or interrupted stage, reusing valid results from previous stages. Continue with the remaining stages after the retry succeeds.
+- If the user returns to Review information without changing the assessment information, Start assessment follows the same retry rules.
+- If the assessment information changes, discard previous processing results and start a new assessment run from the beginning.
+- After cancellation, abandonment, or loss of the temporary assessment state, do not reuse previous processing results.
+- Do not automatically restart the assessment. Individual processing operations may have their own bounded retry rules.
+- Prevent duplicate active processing requests.
 - An active model clarification is a pause, not a failed run. Continue on that screen resumes processing as defined in Section 4.3.
 
 ## 7. UX writing

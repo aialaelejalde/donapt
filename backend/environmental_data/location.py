@@ -14,9 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraint
 from backend.integrations.open_meteo import OpenMeteoError, search_geocoding
 
 PlaceName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-COUNTRY_CODES = frozenset(
-    entry["code"] for entry in json.loads(files(__package__).joinpath("countries.json").read_text(encoding="utf-8"))
-)
+COUNTRY_NAMES = {
+    entry["code"]: entry["name"]
+    for entry in json.loads(files(__package__).joinpath("countries.json").read_text(encoding="utf-8"))
+}
+COUNTRY_CODES = frozenset(COUNTRY_NAMES)
 
 
 class Location(BaseModel):

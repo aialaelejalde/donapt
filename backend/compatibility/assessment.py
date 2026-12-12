@@ -149,6 +149,7 @@ def _prepare_reporting_data(inputs, requirements, assignments, evidence, answers
     used_refs = dict.fromkeys(ref for finding in (*report_findings, *warnings) for ref in finding.evidence)
     report_evidence = {ref: evidence[ref] for ref in used_refs}
     used_sources = {item.document_id for item in report_evidence.values() if isinstance(item, Evidence)}
+    used_sources.update(quote.document_id for item in report_requirements.values() for quote in item.evidence)
     equipment = inputs.extraction.equipment
     used_sources.update(quote.document_id for field in (equipment.type, equipment.description)
                         for quote in field.evidence)
