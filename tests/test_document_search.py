@@ -10,6 +10,34 @@ from backend.document_search.provenance import DocumentCandidate, discover_docum
 from backend.integrations.public_web import PageResponse
 
 
+def test_source_discovery_retry_reuses_completed_exa_query(monkeypatch):
+    url = "https://publisher.example/manual.pdf"
+    searches = []
+    discoveries = []
+
+    def exa(query):
+        searches.append(query)
+        return [{"url": url}]
+
+    def discover(urls, model):
+        discoveries.append((urls, model))
+        if len(discoveries) == 1:
+            raise RuntimeError("Discovery failed")
+        return [provenance.DocumentCandidate(url, "https://publisher.example", "observed_link")]
+
+    monkeypatch.setattr(search, "search_exa", exa)
+    monkeypatch.setattr(search, "discover_document_candidates", discover)
+    saved = {}
+    with search.retain_search_results(saved):
+        with pytest.raises(RuntimeError, match="Discovery failed"):
+            search.search_documents("query", "X100")
+    with search.retain_search_results(saved):
+        assert search.search_documents("query", "X100")[0].document_url == url
+    assert searches == ["query"]
+    assert discoveries == [([url], "X100")] * 2
+    assert saved == {}
+
+
 @pytest.fixture
 def web(monkeypatch):
     client = Mock()

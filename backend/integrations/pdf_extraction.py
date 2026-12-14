@@ -23,7 +23,7 @@ from backend.settings import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def extract_pdf_pages(pdf: bytes) -> list[dict]:
+def extract_pdf_pages(pdf: bytes, *, saved_pages: list[dict] | None = None) -> list[dict]:
     """Return one text result per physical page, recording its origin or failure."""
     pages = []
     ocr_time_left = float(OCR_DOCUMENT_TIMEOUT)
@@ -40,6 +40,9 @@ def extract_pdf_pages(pdf: bytes) -> list[dict]:
             raise ValueError("Expected a PDF document.")
         for index in range(document.page_count):
             check_cancelled()
+            if saved_pages is not None and saved_pages[index]["error"] in (None, "ocr_no_text"):
+                pages.append(saved_pages[index])
+                continue
             result = {"page": index + 1, "text": None, "origin": None, "error": None}
             pages.append(result)
             try:

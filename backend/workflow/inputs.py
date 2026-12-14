@@ -3,10 +3,13 @@ Defines and organizes the equipment and facility input data
 required for the assessment.
 """
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from hashlib import sha256
+from struct import pack
 from types import MappingProxyType
 
 from pydantic import TypeAdapter
@@ -30,6 +33,17 @@ class InitialAssessmentInput:
     local_date: date
     utc_date: date
     original_form: Mapping[str, FormValue]
+
+    def form_fingerprint(self) -> bytes:
+        """Create a fingerprint to detect any changes in the form answers or the selected location."""
+        def exact(value):
+            return ("float", pack("!d", value).hex()) if type(value) is float else (type(value).__name__, value)
+
+        form = sorted((key, exact(value)) for key, value in self.original_form.items())
+        location = None if self.location is None else sorted(
+            (key, exact(value)) for key, value in self.location.model_dump().items()
+        )
+        return sha256(json.dumps((form, location), ensure_ascii=True).encode("ascii")).digest()
 
 
 def prepare_assessment_input(

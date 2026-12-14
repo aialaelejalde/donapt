@@ -33,6 +33,7 @@ from backend.workflow import run
 from backend.workflow.inputs import prepare_assessment_input
 from backend.workflow.lifecycle import EvaluationLifecycle
 from test_compatibility import requirement as compatibility_requirement
+from test_legal_review import assessment_rows
 
 
 PRIMARY = "https://publisher.example/catalog"
@@ -42,6 +43,7 @@ PDF = b"%PDF-1.7 synthetic bytes"
 PAGES = [{"page": 1, "text": "X100 Manual", "origin": "native", "error": None}]
 MATCH = DocumentIdentity("match", "Manual for the model.", [{"page": 1, "quote": "X100 Manual"}])
 STARTED_AT = datetime.fromisoformat("2026-12-01T00:15:00+01:00")
+run_legal_review_original = run.run_legal_review
 
 
 
@@ -1432,3 +1434,241 @@ def test_server_startup_cleans_only_managed_residual_workspaces(tmp_path):
         assert unrelated.is_dir()
     finally:
         manager.close()
+
+
+@pytest.mark.parametrize(("stage", "calls"), [
+    ("extract", (2, 1, 1, 1)),
+    ("environment", (1, 2, 1, 1)),
+    ("assess", (1, 1, 2, 1)),
+    ("report", (1, 1, 1, 2)),
+])
+def test_try_again_replays_only_failed_stage_and_dependents(lifecycle, form, integrated_backend, stage, calls):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    operation = getattr(services, stage)
+    original = operation.side_effect
+
+    def fail_once(*args):
+        if operation.call_count == 1:
+            raise RuntimeError("Simulated failure")
+        return original(*args) if original is not None else operation.return_value
+
+    operation.side_effect = fail_once
+    initial = _initial_input(form)
+    entry = manager.start("owner", initial)
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    assert manager.review("owner", entry.id) == initial.original_form
+    submitted = replace(initial, local_date=initial.local_date.replace(day=2), utc_date=initial.local_date)
+    if stage == "report":
+        restarted = manager.start("owner", submitted, attempt_id=failed.attempt_id)
+    else:
+        restarted = manager.retry("owner", entry.id, submitted, attempt_id=failed.attempt_id)
+    assert restarted.id == entry.id and restarted.attempt_id != failed.attempt_id
+    completed = _wait_state(manager, "owner", entry.id, "completed")
+    assert completed.report.assessment_date == initial.local_date
+    assert services.environment.call_args.args[1] == initial.utc_date
+    assert tuple(getattr(services, name).call_count for name in ("extract", "environment", "assess", "report")) == calls
+    assert services.search.call_count == 4
+    services.legal.assert_called_once()
+    services.identity.assert_called_once()
+    assert manager.retry("owner", entry.id).report is completed.report
+    assert services.report.call_count == calls[-1]
+
+
+def test_retry_collection_replays_only_failed_queries_and_candidate_operations(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    first = DocumentCandidate("https://publisher.example/first.pdf", PRIMARY, "observed_link")
+    second = DocumentCandidate("https://publisher.example/second.pdf", PRIMARY, "observed_link")
+    services.search.side_effect = [[], RuntimeError("Unavailable query"), [first, second], [], []]
+    authorized = services.legal.return_value
+    unavailable = run.LegalReviewResult("technical_unavailable", WebReview("technical_unavailable", None, {}))
+    services.legal.side_effect = [authorized, unavailable, authorized]
+    services.identity.side_effect = [RuntimeError("Identity unavailable"), MATCH, MATCH]
+    entry = manager.start("owner", _initial_input(form))
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    assert failed.stage == "collection"
+    initial_calls = list(services.search.call_args_list)
+
+    manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    _wait_state(manager, "owner", entry.id, "completed")
+
+    assert services.search.call_args_list == [*initial_calls, initial_calls[1]]
+    assert [args.args[0] for args in services.legal.call_args_list] == [
+        first.document_url, second.document_url, second.document_url,
+    ]
+    assert services.identity.call_count == 3
+    assert len(services.extract.call_args.args[3]) == 2
+    assert not services.assess.call_args.args[0].document_collection_incomplete_due_to_error
+
+
+def test_retry_legal_reuses_web_download_and_valid_ocr_after_pdf_model_failure(
+    lifecycle, form, integrated_backend, monkeypatch,
+):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    monkeypatch.setattr(run, "run_legal_review", run_legal_review_original)
+    web = Mock(return_value=WebReview("internal_review_required", assessment_rows(), {}))
+    download = Mock(return_value=PageResponse(DOWNLOAD_URL, pdf=PDF))
+    pages = Mock(return_value=PAGES)
+    legal_output = {"operations": assessment_rows()}
+    generate = Mock(side_effect=[RuntimeError("PDF generation failed"), {
+        "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(legal_output)}]},
+        ],
+    }])
+    monkeypatch.setattr(run, "interpret_web_review", web)
+    monkeypatch.setattr(run, "download_pdf", download)
+    monkeypatch.setattr(interpreter, "extract_pdf_pages", pages)
+    monkeypatch.setattr(interpreter, "create_response", generate)
+
+    entry = manager.start("owner", _initial_input(form))
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    services.identity.assert_not_called()
+    manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    _wait_state(manager, "owner", entry.id, "completed")
+    web.assert_called_once()
+    download.assert_called_once()
+    pages.assert_called_once()
+    assert generate.call_count == 2
+    services.identity.assert_called_once()
+
+
+def test_retry_collection_changes_extraction_input_but_keeps_independent_environment(
+    lifecycle, form, integrated_backend,
+):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    first = DocumentCandidate("https://publisher.example/first.pdf", PRIMARY, "observed_link")
+    second = DocumentCandidate("https://publisher.example/second.pdf", PRIMARY, "observed_link")
+    services.search.side_effect = [[first, second], [], [], []]
+    services.identity.side_effect = [MATCH, RuntimeError("Identity unavailable"), MATCH]
+    valid = services.extract.return_value
+    services.extract.side_effect = [replace(valid, requirements=()), valid]
+    entry = manager.start("owner", _initial_input(form))
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+
+    manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    _wait_state(manager, "owner", entry.id, "completed")
+
+    assert [len(attempt.args[3]) for attempt in services.extract.call_args_list] == [1, 2]
+    assert services.legal.call_count == 2 and services.identity.call_count == 3
+    services.environment.assert_called_once()
+    assert services.assess.call_count == 2
+
+
+@pytest.mark.parametrize("change", ["space", "type", "hidden", "location"])
+def test_retry_starts_clean_if_exact_form_or_location_changes(lifecycle, form, integrated_backend, change):
+    manager, _, root = lifecycle
+    services = integrated_backend
+    candidate = next(services.search.side_effect)[0]
+    services.search.side_effect = lambda *_: [candidate]
+    services.extract.side_effect = RuntimeError("Extraction failed")
+    location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
+                        latitude=43.26, longitude=-2.93, elevation=19)
+    original_form = form | {"frequency": 50}
+    initial = prepare_assessment_input(original_form, started_at=STARTED_AT, location=location)
+    entry = manager.start("owner", initial)
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    if change == "space":
+        original_form["model"] = "  A-12 "
+    elif change == "type":
+        original_form["frequency"] = 50.0
+    elif change == "hidden":
+        original_form["voltage"] = "Another hidden value"
+    else:
+        location = location.model_copy(update={"id": 2})
+    edited = prepare_assessment_input(original_form, started_at=STARTED_AT, location=location)
+    restarted = manager.retry("owner", entry.id, edited, attempt_id=failed.attempt_id)
+    assert restarted.id != entry.id
+    _wait_state(manager, "owner", restarted.id, "failed")
+    assert not (root / f"assessment-{entry.id}").exists()
+    assert services.legal.call_count == services.identity.call_count == services.extract.call_count == 2
+
+
+def test_retry_coalesces_duplicate_requests_and_recovers_after_connection_loss(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    entered, release = Event(), Event()
+
+    def fail_with_gate(*args):
+        if services.report.call_count == 2:
+            entered.set()
+            assert release.wait(15)
+        raise RuntimeError("Simulated reporting failure")
+
+    services.report.side_effect = fail_with_gate
+    entry = manager.start("owner", _initial_input(form))
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    barrier = Barrier(2)
+
+    def retry():
+        barrier.wait(timeout=15)
+        return manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(retry) for _ in range(2)]
+            first, second = [future.result(timeout=15) for future in futures]
+        assert first.attempt_id == second.attempt_id != failed.attempt_id
+        assert entered.wait(15)
+        assert manager.retry("owner", entry.id).attempt_id == first.attempt_id
+    finally:
+        release.set()
+    next_failure = _wait_state(manager, "owner", entry.id, "failed")
+    assert manager.retry("owner", entry.id, attempt_id=failed.attempt_id) == next_failure
+    assert services.report.call_count == 2
+    services.extract.assert_called_once()
+
+
+def test_retry_preserves_the_effective_model_and_does_not_repeat_clarification(
+    lifecycle, form, integrated_backend,
+):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    candidates = next(services.search.side_effect)
+    services.search.side_effect = [candidates, [], [], [], []]
+    services.identity.side_effect = [_match_with_variants("X100-A"), MATCH]
+    result = services.extract.return_value
+    services.extract.side_effect = [RuntimeError("Extraction failed"), result]
+    initial = _initial_input(form)
+    entry = manager.start("owner", initial)
+    paused = _wait_state(manager, "owner", entry.id, "awaiting_clarification")
+    manager.answer("owner", entry.id, paused.clarification_id, "detected", "X100-A")
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+
+    manager.retry("owner", entry.id, initial, attempt_id=failed.attempt_id)
+    completed = _wait_state(manager, "owner", entry.id, "completed")
+
+    assert completed.model_options == () and completed.report.model == "X100-A"
+    assert [attempt.args[1] for attempt in services.extract.call_args_list] == ["X100-A", "X100-A"]
+    services.legal.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "abandoned", "expired"])
+def test_discarded_evaluations_do_not_reuse_results(lifecycle, form, integrated_backend, reason):
+    manager, clock, root = lifecycle
+    services = integrated_backend
+    candidate = next(services.search.side_effect)[0]
+    services.search.side_effect = lambda *_: [candidate]
+    services.identity.return_value = _match_with_variants("X100-A")
+    initial = _initial_input(form)
+    entry = manager.start("owner", initial)
+    paused = _wait_state(manager, "owner", entry.id, "awaiting_clarification")
+    old_workspace = root / f"assessment-{entry.id}"
+    assert old_workspace.exists()
+    if reason == "cancelled":
+        manager.cancel("owner", entry.id)
+        restarted = manager.retry("owner", entry.id, initial, attempt_id=paused.attempt_id)
+    else:
+        if reason == "expired":
+            clock.return_value += 1800
+            manager.expire()
+        else:
+            manager.abandon("owner", entry.id)
+        with pytest.raises(KeyError):
+            manager.retry("owner", entry.id, initial, attempt_id=paused.attempt_id)
+        restarted = manager.start("owner", initial)
+    assert restarted.id != entry.id and not old_workspace.exists()
+    _wait_state(manager, "owner", restarted.id, "awaiting_clarification")
+    assert services.legal.call_count == services.identity.call_count == 2

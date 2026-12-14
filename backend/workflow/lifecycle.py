@@ -41,6 +41,7 @@ class EvaluationSnapshot:
     model_options: tuple[str, ...]
     outcome: Outcome | None
     report: AssessmentReport | None
+    attempt_id: str
 
 
 @dataclass
@@ -51,6 +52,7 @@ class _Evaluation:
     workspace: Path
     form: Mapping[str, FormValue] | None
     last_activity: float
+    form_fingerprint: bytes
     state: EvaluationState = "running"
     stage: ProcessingStage = "collection"
     clarification_id: str | None = None
@@ -60,11 +62,13 @@ class _Evaluation:
     workflow: AssessmentWorkflow | None = None
     worker: Thread | None = None
     stop: Event = field(default_factory=Event)
+    attempt_id: str = ""
 
     def snapshot(self) -> EvaluationSnapshot:
         """Return a snapshot of the current evaluation state."""
         return EvaluationSnapshot(
             self.id, self.state, self.stage, self.clarification_id, self.model_options, self.outcome, self.report,
+            self.attempt_id,
         )
 
 
@@ -86,7 +90,9 @@ class EvaluationLifecycle:
         self._janitor = Thread(target=self._sweep, name="donapt-expiry", daemon=True)
         self._janitor.start()
 
-    def start(self, session_id: str, initial: InitialAssessmentInput) -> EvaluationSnapshot:
+    def start(
+        self, session_id: str, initial: InitialAssessmentInput, *, attempt_id: str | None = None,
+    ) -> EvaluationSnapshot:
         if not session_id:
             raise ValueError("A session identifier is required.")
         with self._lock:
@@ -95,26 +101,70 @@ class EvaluationLifecycle:
             previous = self._sessions.get(session_id)
             if previous is not None and self._expire(previous, self._clock()):
                 previous = None
+            if previous is not None and attempt_id is not None and previous.attempt_id != attempt_id:
+                return previous.snapshot()
+            unchanged = previous is not None and previous.form_fingerprint == initial.form_fingerprint()
             if previous is not None:
                 if previous.worker is not None or previous.state in ("running", "awaiting_clarification"):
+                    if attempt_id is not None and unchanged and previous.state in ("running", "awaiting_clarification"):
+                        return previous.snapshot()
                     raise RuntimeError("The session already has an active evaluation.")
+                if unchanged and previous.state == "failed":
+                    return self._resume(previous)
+                if unchanged and attempt_id is not None and previous.state == "completed":
+                    return previous.snapshot()
+            return self._start_new(session_id, initial, previous)
 
-            identifier = uuid4().hex
-            workspace = self._root / f"assessment-{identifier}"
-            workspace.mkdir(mode=0o700)
-            entry = _Evaluation(identifier, session_id, workspace, initial.original_form, self._clock())
-            try:
-                entry.workflow = AssessmentWorkflow(
-                    initial, workspace=workspace, on_stage=lambda stage: self._set_stage(entry, stage),
-                )
-            except Exception:
-                self._remove_workspace(workspace)
-                raise
-            if previous is not None:
-                self._stop(previous, "abandoned")
-            self._sessions[session_id] = entry
-            self._launch(entry)
+    def retry(
+        self, session_id: str, evaluation_id: str, initial: InitialAssessmentInput | None = None, *,
+        attempt_id: str | None = None,
+    ) -> EvaluationSnapshot:
+        """Recover the current attempt or restart it after a user action."""
+        with self._lock:
+            entry = self._get(session_id, evaluation_id)
+            if attempt_id is not None and attempt_id != entry.attempt_id:
+                return entry.snapshot()
+            changed = initial is not None and initial.form_fingerprint() != entry.form_fingerprint
+            if entry.worker is not None or entry.state in ("running", "awaiting_clarification"):
+                if changed:
+                    raise RuntimeError("The session already has an active evaluation.")
+                return entry.snapshot()
+            if initial is not None and (changed or entry.state == "cancelled"):
+                return self._start_new(session_id, initial, entry)
+            if entry.state == "failed":
+                return self._resume(entry)
             return entry.snapshot()
+
+    def _start_new(
+        self, session_id: str, initial: InitialAssessmentInput, previous: _Evaluation | None,
+    ) -> EvaluationSnapshot:
+        """Start a new assessment and discard the previous one, if it exists."""
+        identifier = uuid4().hex
+        workspace = self._root / f"assessment-{identifier}"
+        workspace.mkdir(mode=0o700)
+        entry = _Evaluation(
+            identifier, session_id, workspace, initial.original_form, self._clock(), initial.form_fingerprint(),
+        )
+        try:
+            entry.workflow = AssessmentWorkflow(
+                initial, workspace=workspace, on_stage=lambda stage: self._set_stage(entry, stage),
+            )
+        except Exception:
+            self._remove_workspace(workspace)
+            raise
+        if previous is not None:
+            self._stop(previous, "abandoned")
+        self._sessions[session_id] = entry
+        self._launch(entry)
+        return entry.snapshot()
+
+    def _resume(self, entry: _Evaluation) -> EvaluationSnapshot:
+        """Launch one new attempt from the saved failure point."""
+        entry.state = "running"
+        entry.outcome = None
+        entry.last_activity = self._clock()
+        self._launch(entry, retry=True)
+        return entry.snapshot()
 
     def snapshot(self, session_id: str, evaluation_id: str) -> EvaluationSnapshot:
         """Return the evaluation snapshot without updating its last activity."""
@@ -132,7 +182,7 @@ class EvaluationLifecycle:
         """Retrieve the original form answers and update the last activity time."""
         with self._lock:
             entry = self._get(session_id, evaluation_id)
-            if entry.state not in ("failed", "unable_to_assess", "cancelled") or entry.form is None:
+            if entry.state in ("completed", "abandoned") or entry.form is None:
                 raise RuntimeError("This evaluation is not available for review.")
             entry.last_activity = self._clock()
             return entry.form
@@ -197,12 +247,14 @@ class EvaluationLifecycle:
         self._stop(entry, "abandoned")
         return True
 
-    def _launch(self, entry: _Evaluation) -> None:
+    def _launch(self, entry: _Evaluation, *, retry: bool = False) -> None:
         """Start the worker thread responsible for processing the evaluation."""
         workflow = entry.workflow
         if workflow is None:
             raise RuntimeError("The evaluation workflow is not available.")
-        worker = Thread(target=self._run, args=(entry, workflow), name=f"donapt-{entry.id}", daemon=True)
+        if retry or not entry.attempt_id:
+            entry.attempt_id = uuid4().hex
+        worker = Thread(target=self._run, args=(entry, workflow, retry), name=f"donapt-{entry.id}", daemon=True)
         entry.worker = worker
         try:
             worker.start()
@@ -219,13 +271,13 @@ class EvaluationLifecycle:
             check_cancelled()
             entry.stage = stage
 
-    def _run(self, entry: _Evaluation, workflow: AssessmentWorkflow) -> None:
+    def _run(self, entry: _Evaluation, workflow: AssessmentWorkflow, retry: bool) -> None:
         options = ()
         failed = False
         try:
             with cancellation_scope(entry.stop.is_set):
                 check_cancelled()
-                options = workflow.advance()
+                options = workflow.retry(entry.stage) if retry else workflow.advance()
         except OperationCancelled:
             failed = True
         except Exception as error:

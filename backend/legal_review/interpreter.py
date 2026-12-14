@@ -1,9 +1,8 @@
-"""
-Uses GPT to interpret the collected legal information and
-identify restrictions and conditions applicable to the intended uses.
-"""
+"""Use an AI model to interpret legal information and identify
+restrictions and conditions for the intended uses."""
 
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -35,6 +34,7 @@ _FINAL_WEB_INPUT_NOTE = (
 
 @dataclass(frozen=True)
 class WebReview:
+    """Store the results of the web legal review."""
 
     decision: str
     operations: list[dict] | None
@@ -46,6 +46,7 @@ class WebReview:
 
 @dataclass(frozen=True)
 class PdfReview:
+    """Store the results of the internal PDF legal review."""
     
     decision: str
     operations: list[dict] | None = None
@@ -57,9 +58,8 @@ class PdfReview:
 
 
 def interpret_web_review(primary_url: str | None, document_url: str) -> WebReview:
-    """Coordinate the legal review of web sources using GPT
-    before downloading the technical document.
-    """
+    """Review legal information from web sources using an AI model
+    before downloading the technical document."""
     with collect_legal_information(primary_url, document_url) as collector:
         primary = collector.primary
         primary_source = asdict(primary)
@@ -155,10 +155,12 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                          "generation_unfinished")
 
 
-def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -> PdfReview:
-    """Coordinate the internal legal review of the technical PDF
-    using GPT and the previously collected web sources.
-    """
+def interpret_pdf_review(
+    web_review: WebReview, document_url: str, pdf: bytes, *,
+    saved_pages: list[dict] | None = None, keep_pages: Callable[[list[dict]], None] | None = None,
+) -> PdfReview:
+    """Review legal information inside the PDF using an AI model
+    and the previously collected web sources."""
     web_decision = web_review.decision
     if web_decision != "internal_review_required":
         return PdfReview(
@@ -169,7 +171,12 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
         )
 
     try:
-        extracted = extract_pdf_pages(pdf)
+        if saved_pages is None:
+            extracted = extract_pdf_pages(pdf)
+        elif any(page["error"] not in (None, "ocr_no_text") for page in saved_pages):
+            extracted = extract_pdf_pages(pdf, saved_pages=saved_pages)
+        else:
+            extracted = saved_pages
     except (RuntimeError, ValueError, OSError):
         return PdfReview(
             decide_pdf_review(web_decision, None, pdf_text_available=False),
@@ -177,6 +184,8 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             error_code="pdf_extraction_failed",
         )
 
+    if keep_pages is not None:
+        keep_pages(extracted)
     page_errors = tuple(
         (page["page"], page["error"]) for page in extracted if page["error"] is not None
     )
@@ -310,9 +319,7 @@ _READ_PAGES = {
 
 
 def _assessment_format(*, internal: bool) -> dict:
-    """Define the JSON response format required from GPT
-    for the web or internal PDF review.
-    """
+    """Define the JSON response format for the web or internal PDF review."""
     citation_fields = {"quote": _TEXT, "source_url": _TEXT}
     if internal:
         citation_fields["page"] = {"type": ["integer", "null"]}
@@ -347,7 +354,7 @@ def _readable_texts(sources: dict[str, dict]) -> dict[str, str | list[str]]:
 
 
 def _read_link_request(call: dict) -> tuple[str, list[str]]:
-    """Extract the IDs of the web sources GPT wants to consult."""
+    """Extract the IDs of the web sources requested by the AI model."""
     call_id, arguments = call.get("call_id"), call.get("arguments")
     if call.get("name") != "read_pages" or not isinstance(call_id, str) or not call_id:
         raise ValueError("Invalid web navigation call.")

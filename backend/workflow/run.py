@@ -21,10 +21,11 @@ from backend.document_search.collection import (
 )
 from backend.document_search.download import download_pdf
 from backend.document_search.provenance import DocumentCandidate
-from backend.document_search.search import build_document_queries, search_documents
+from backend.document_search.search import build_document_queries, retain_search_results, search_documents
 from backend.environmental_data.climate import load_environment
 from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import (
+    PageResponse,
     UnsafeAddress,
     cache_web_requests,
     page_url,
@@ -38,12 +39,15 @@ from backend.legal_review.interpreter import (
 )
 from backend.reporting.generator import generate_report
 from backend.reporting.report import AssessmentReport
-from backend.technical_extraction.extraction import extract_technical_requirements
+from backend.technical_extraction.extraction import extract_technical_requirements, retain_prepared_extraction
 from backend.technical_extraction.validation import UnusableExtractionError, ValidatedExtraction, ValidationDiagnostic
 from backend.workflow.inputs import InitialAssessmentInput
 
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
+)
+_candidate_checkpoint: ContextVar[CandidateRecord | None] = ContextVar(
+    "candidate_checkpoint", default=None,
 )
 _LOGGER = logging.getLogger(__name__)
 ProcessingStage = Literal["collection", "extraction", "environment", "compatibility", "reporting"]
@@ -83,11 +87,14 @@ class AssessmentWorkflow:
         self.report: AssessmentReport | None = None
         self.outcome: Outcome | None = None
         self.failure_stage: ProcessingStage | None = None
-        self._legal_failure = False
+        self._environment_ready = False
+        self._prepared_extraction = {}
+        self._extraction_documents: tuple[AuthorizedDocument, ...] = ()
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
         self._offered: dict[str, set[str]] = {}
         self._web_cache = {}
+        self._search_results: dict[tuple[str, str], list[dict]] = {}
         self._legal_cache: dict[tuple[str, str], WebReview] = {}
         self._collection = DocumentCollection(
             manufacturer, model, build_document_queries, search_documents,
@@ -119,11 +126,48 @@ class AssessmentWorkflow:
         """Advance until clarification is required or extraction reaches an outcome."""
         if self.pending_variants or self.complete:
             return self.pending_variants
+        if not self.collection_complete:
+            self._collect()
+            if self.pending_variants:
+                return self.pending_variants
+        if self.extraction_status == "pending":
+            self._extract()
+        if self.initial_input is not None:
+            self._evaluate(self.initial_input)
+        self.complete = True
+        return ()
+
+    def retry(self, failed_stage: ProcessingStage) -> tuple[DocumentVariant, ...]:
+        """Repeat failed work without clearing valid assessment results."""
+        stage = self.failure_stage or failed_stage
+        if stage == "collection" or (stage == "compatibility" and self.document_collection_incomplete_due_to_error):
+            self.collection_complete = False
+            self._collection.retry_failed_operations()
+            self._legal_cache = {key: value for key, value in self._legal_cache.items()
+                                 if value.decision != "technical_unavailable"}
+            self._web_cache = {key: value for key, value in self._web_cache.items()
+                               if getattr(value, "error", None) in (None, "unsupported_content_type")}
+        if stage == "extraction":
+            self.extraction_status = "pending"
+            self.extraction_error = None
+            self.extraction_diagnostics = ()
+        if stage != "reporting":
+            self.assessment_result = None
+            if self.environment is not None and "archive_error" in self.environment.provenance:
+                self._environment_ready = False
+        self.failure_stage = None
+        self.outcome = None
+        self.complete = False
+        return self.advance()
+
+    def _collect(self) -> None:
+        """Continue the current model round until collection finishes or needs a reply."""
         self._enter_stage("collection")
         current = model_comparison_key(self.model)
         with (
             cache_web_requests(self._web_cache, cache_binary=self._workspace is None),
             _cache_web_reviews(self._legal_cache),
+            retain_search_results(self._search_results),
         ):
             while not self._collection.target_reached and (record := self._collection.next_candidate()):
                 check_cancelled()
@@ -141,7 +185,7 @@ class AssessmentWorkflow:
                 if self._variants.keys() - offered:
                     self.pending_variants = self.variants
                     offered.update(self._variants)
-                    return self.pending_variants
+                    return
         if self._collection.target_reached or not self._collection.failed_queries:
             self.search_status = "completed"
         elif self._collection.successful_queries:
@@ -149,26 +193,27 @@ class AssessmentWorkflow:
         else:
             self.search_status = "technical_error"
         self.document_collection_incomplete_due_to_error = not self._collection.target_reached and bool(
-            self._collection.failed_queries or self._legal_failure or self.identity_failures
+            self._collection.failed_queries or self._collection.has_legal_failures or self.identity_failures
         )
         self.collection_complete = True
-        self._web_cache.clear()
-        self._legal_cache.clear()
-        self._extract()
-        if self.initial_input is not None:
-            self._evaluate(self.initial_input)
-        self.complete = True
-        return ()
+        if self.documents != self._extraction_documents:
+            self._prepared_extraction.clear()
+            self.extraction_result = None
+            self.extraction_status = "pending"
+            self.extraction_error = None
+            self.extraction_diagnostics = ()
 
     def _extract(self) -> None:
+        self._extraction_documents = self.documents
         if not self.documents:
             self.extraction_status = "skipped"
             return
         try:
             self._enter_stage("extraction")
-            self.extraction_result = extract_technical_requirements(
-                self.manufacturer, self.model, self.variant_status, self.documents,
-            )
+            with retain_prepared_extraction(self._prepared_extraction):
+                self.extraction_result = extract_technical_requirements(
+                    self.manufacturer, self.model, self.variant_status, self.documents,
+                )
         except (ValueError, RuntimeError, OSError) as error:
             self.extraction_error = str(error)
             if isinstance(error, UnusableExtractionError):
@@ -177,6 +222,8 @@ class AssessmentWorkflow:
             _LOGGER.warning("Technical extraction failed: %s", error)
         else:
             self.extraction_status = "completed" if self.extraction_result is not None else "skipped"
+            if self.extraction_result is not None:
+                self._prepared_extraction.clear()
 
     def _evaluate(self, initial: InitialAssessmentInput) -> None:
         if self.extraction_status == "technical_error":
@@ -194,21 +241,24 @@ class AssessmentWorkflow:
         location = initial.location
         stage: ProcessingStage = "environment"
         try:
-            self._enter_stage(stage)
-            self.environment = load_environment(location, initial.utc_date)
+            if not self._environment_ready:
+                self._enter_stage(stage)
+                self.environment = load_environment(location, initial.utc_date)
+                self._environment_ready = True
             stage = "compatibility"
-            self._enter_stage(stage)
-            self.assessment_result = assess(AssessmentInput(
-                manufacturer=self.manufacturer,
-                model=self.model,
-                variant_status=self.variant_status,
-                extraction=self.extraction_result,
-                answers=initial.answers,
-                locality_id=location.locality_id if location is not None else None,
-                environment=self.environment,
-                document_urls=self.extraction_result.document_urls,
-                document_collection_incomplete_due_to_error=self.document_collection_incomplete_due_to_error,
-            ))
+            if self.assessment_result is None:
+                self._enter_stage(stage)
+                self.assessment_result = assess(AssessmentInput(
+                    manufacturer=self.manufacturer,
+                    model=self.model,
+                    variant_status=self.variant_status,
+                    extraction=self.extraction_result,
+                    answers=initial.answers,
+                    locality_id=location.locality_id if location is not None else None,
+                    environment=self.environment,
+                    document_urls=self.extraction_result.document_urls,
+                    document_collection_incomplete_due_to_error=self.document_collection_incomplete_due_to_error,
+                ))
             data = self.assessment_result.reporting_data
             self.outcome = data.outcome
             if self.outcome == "Something went wrong":
@@ -248,8 +298,12 @@ class AssessmentWorkflow:
             self._accepted_models.add(key)
             self.variant_status = "specified"
             self._variants.clear()
-            self._legal_failure = False
+            self._search_results.clear()
             self._collection.change_model(model)
+        self._prepared_extraction.clear()
+        self._extraction_documents = ()
+        self.extraction_status = "pending"
+        self.extraction_result = None
         self.pending_variants = ()
 
     def _enter_stage(self, stage: ProcessingStage) -> None:
@@ -260,15 +314,15 @@ class AssessmentWorkflow:
     def _process_candidate(self, record: CandidateRecord) -> AuthorizedDocument | None:
         """Process a candidate by performing or reusing legal and identity reviews."""
         legal = record.legal_review
-        if legal is None:
+        if legal is None or legal.decision == "technical_unavailable":
             candidate = record.candidate
             try:
-                legal = run_legal_review(candidate.document_url, candidate.source_url)
+                token = _candidate_checkpoint.set(record if self._workspace is not None else None)
+                try:
+                    legal = run_legal_review(candidate.document_url, candidate.source_url)
+                finally:
+                    _candidate_checkpoint.reset(token)
                 check_cancelled()
-                if self._workspace is not None and legal.decision == "authorized" and legal.pdf:
-                    path = self._workspace / f"{uuid4().hex}.pdf"
-                    path.write_bytes(legal.pdf)
-                    legal = replace(legal, pdf=None, pdf_path=path)
             except UnsafeAddress:
                 _LOGGER.info("Skipping candidate whose URL could not be prepared for HTTPS.")
                 return None
@@ -279,18 +333,21 @@ class AssessmentWorkflow:
                     WebReview("technical_unavailable", None, {}, error_code="legal_review_failed"),
                 )
             self._collection.record_legal_review(record, legal)
-        if legal.decision == "technical_unavailable":
-            self._legal_failure = True
         if legal.decision != "authorized":
             return None
         failure = None
-        if self.model in record.identities:
+        if self.model in record.identities and self.model not in record.identity_failures:
             identity = record.identities[self.model]
         else:
             identity = None
             started = monotonic()
             try:
                 check_cancelled()
+                if self._workspace is not None and legal.pdf:
+                    path = self._workspace / f"{uuid4().hex}.pdf"
+                    path.write_bytes(legal.pdf)
+                    legal = replace(legal, pdf=None, pdf_path=path)
+                    record.legal_review = legal
                 if not (legal.pdf or legal.pdf_path) or not legal.pdf_review or not legal.pdf_review.pages:
                     raise ValueError("Authorized PDF or page records are missing.")
                 identity = identify_document(self.manufacturer, self.model, legal.pdf_review.pages)
@@ -321,8 +378,16 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
 
     check_cancelled()
     started = monotonic()
+    record = _candidate_checkpoint.get()
     try:
-        download = download_pdf(document_url)
+        download = None
+        if record is not None and record.pending_pdf is not None:
+            if record.pending_document_url != document_url:
+                _clear_candidate_pdf(record)
+            else:
+                download = PageResponse(document_url, pdf=record.pending_pdf)
+        if download is None:
+            download = download_pdf(document_url)
     finally:
         _LOGGER.info("PDF download took %.3f s", monotonic() - started)
     if download.error is not None or not download.pdf:
@@ -340,7 +405,21 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
         )
 
     check_cancelled()
-    pdf_review = interpret_pdf_review(web_review, download.url, download.pdf)
+    if record is not None:
+        if record.pending_pdf is None:
+            record.pending_pdf = download.pdf
+            record.pending_document_url = document_url
+
+        def keep_pages(pages: list[dict]) -> None:
+            record.pending_pages = pages
+
+        pdf_review = interpret_pdf_review(
+            web_review, download.url, download.pdf, saved_pages=record.pending_pages, keep_pages=keep_pages,
+        )
+    else:
+        pdf_review = interpret_pdf_review(web_review, download.url, download.pdf)
+    if record is not None and pdf_review.decision != "technical_unavailable":
+        _clear_candidate_pdf(record)
     return LegalReviewResult(
         pdf_review.decision,
         web_review,
@@ -348,6 +427,13 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
         pdf=download.pdf if pdf_review.decision == "authorized" else None,
         document_url=download.url if pdf_review.decision == "authorized" else None,
     )
+
+
+def _clear_candidate_pdf(record: CandidateRecord) -> None:
+    """Release working PDF data when it no longer applies."""
+    record.pending_pdf = None
+    record.pending_pages = None
+    record.pending_document_url = None
 
 
 @contextmanager

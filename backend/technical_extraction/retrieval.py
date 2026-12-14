@@ -75,6 +75,7 @@ def prepare_retrieval(
     *,
     count_tokens: Callable[[list[dict]], int],
     max_tokens: int = TECHNICAL_INPUT_TOKENS,
+    checkpoints: dict | None = None,
 ) -> PreparedRetrieval:
     """Prepare authorized document content within the input token budget."""
     if not documents:
@@ -83,10 +84,15 @@ def prepare_retrieval(
         raise ValueError("The token budget must be positive")
 
     diagnostics: list[str] = []
+    saved = checkpoints if checkpoints is not None else {}
     original, document_urls = _original_documents(documents)
     started = monotonic()
     try:
-        full = _with_tables(original, documents, diagnostics)
+        full = saved.get("tables")
+        if full is None:
+            full = _with_tables(original, documents, diagnostics)
+            if not diagnostics:
+                saved["tables"] = full
     finally:
         _LOGGER.info("Technical table reconstruction took %.3f s", monotonic() - started)
     tokens = _count(full, count_tokens)
@@ -94,10 +100,10 @@ def prepare_retrieval(
         return _prepared(original, full, tokens, diagnostics, document_urls)
 
     queries = tuple(query.for_model(model) for query in RETRIEVAL_QUERIES)
-    lexical = _run_retriever(_bm25, original, tuple(query[0] for query in queries),
-                             TECHNICAL_BM25_TIMEOUT, "BM25", diagnostics)
-    semantic = _run_retriever(_semantic, original, tuple(query[1] for query in queries),
-                              TECHNICAL_SEMANTIC_TIMEOUT, "Semantic retrieval", diagnostics)
+    lexical = _saved_rankings(saved, _bm25, original, tuple(query[0] for query in queries),
+                              TECHNICAL_BM25_TIMEOUT, "BM25", diagnostics)
+    semantic = _saved_rankings(saved, _semantic, original, tuple(query[1] for query in queries),
+                               TECHNICAL_SEMANTIC_TIMEOUT, "Semantic retrieval", diagnostics)
 
     failed = {doc.identifier for doc in original if doc.identifier not in lexical and doc.identifier not in semantic}
     if len(failed) == len(original):
@@ -119,6 +125,17 @@ def prepare_retrieval(
     chosen, tokens = _fit_pages(full, mandatory, optional, count_tokens, max_tokens, tokens,
                                 without_coverage=tuple(sorted(missing)))
     return _prepared(original, chosen, tokens, diagnostics, document_urls)
+
+
+def _saved_rankings(saved, worker, documents, queries, timeout, label, diagnostics) -> _Rankings:
+    """Reuse saved rankings or calculate new ones. Only save rankings completed without errors."""
+    if label not in saved:
+        initial_diagnostics = len(diagnostics)
+        rankings = _run_retriever(worker, documents, queries, timeout, label, diagnostics)
+        if len(diagnostics) != initial_diagnostics:
+            return rankings
+        saved[label] = rankings
+    return saved[label]
 
 
 def _original_documents(

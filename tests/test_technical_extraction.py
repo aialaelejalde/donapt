@@ -941,6 +941,24 @@ def extraction_api(monkeypatch):
     return api
 
 
+def test_manual_retry_reuses_preparation_but_checks_the_new_model_response(extraction_api):
+    documents = [_authorized(["A-12 manual", "Input: 230 VAC."])]
+    extraction_api.generate.side_effect = [
+        _extraction_response(requirement(evidence=[citation("Unsupported citation.")])),
+        _extraction_response(requirement()),
+    ]
+    cache = {}
+    with extraction.retain_prepared_extraction(cache):
+        with pytest.raises(UnusableExtractionError):
+            extraction.extract_technical_requirements("Acme", "A-12", "specified", documents)
+        result = extraction.extract_technical_requirements("Acme", "A-12", "specified", documents)
+
+    extraction_api.count.assert_called_once()
+    assert extraction_api.generate.call_count == 2
+    voltage, = [item for item in result.requirements if item.parameter == "voltage"]
+    assert [item.quote for item in voltage.evidence] == ["Input: 230 VAC."]
+
+
 def test_joint_extraction_counts_and_sends_same_complete_request(extraction_api, monkeypatch, caplog):
     monkeypatch.setattr(r, "_run_timed", Mock(side_effect=AssertionError("Full collection fits.")))
     extraction_api.generate.return_value = _extraction_response(

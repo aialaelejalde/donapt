@@ -5,6 +5,8 @@ structured specifications from the language model, and process its response.
 import json
 import logging
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -24,6 +26,17 @@ from backend.technical_extraction.validation import ValidatedExtraction, validat
 
 _PROMPT = Path(__file__).with_name("prompts") / "technical_extraction.txt"
 _LOGGER = logging.getLogger(__name__)
+_prepared_cache: ContextVar[dict | None] = ContextVar("prepared_extraction", default=None)
+
+
+@contextmanager
+def retain_prepared_extraction(cache: dict):
+    """Keep preparation and token counts for retries with the same documents."""
+    token = _prepared_cache.set(cache)
+    try:
+        yield
+    finally:
+        _prepared_cache.reset(token)
 
 
 def extract_technical_requirements(
@@ -55,14 +68,36 @@ def extract_technical_requirements(
         }, ensure_ascii=False)}
 
     started = monotonic()
+    cache = _prepared_cache.get()
+
+    def count(content: list[dict]) -> int:
+        payload = request(content)
+        key = payload["input"]
+        counts = cache.setdefault("counts", {}) if cache is not None else {}
+        if key not in counts:
+            result = count_input_tokens(payload)
+            if type(result) is int and result >= 0:
+                counts[key] = result
+            return result
+        return counts[key]
+
     try:
-        prepared = prepare_retrieval(
-            documents, model, count_tokens=lambda content: count_input_tokens(request(content)),
-        )
+        prepared = cache.get("prepared") if cache is not None else None
+        if prepared is None:
+            if cache is None:
+                prepared = prepare_retrieval(documents, model, count_tokens=count)
+            else:
+                prepared = prepare_retrieval(
+                    documents, model, count_tokens=count, checkpoints=cache.setdefault("retrieval", {}),
+                )
     finally:
         _LOGGER.info("Technical retrieval took %.3f s", monotonic() - started)
     if type(prepared.input_tokens) is not int or not 0 <= prepared.input_tokens <= TECHNICAL_INPUT_TOKENS:
         raise RuntimeError("The technical extraction input budget could not be verified.")
+    if cache is not None:
+        cache["prepared"] = prepared
+        cache.pop("counts", None)
+        cache.pop("retrieval", None)
     for diagnostic in prepared.diagnostics:
         _LOGGER.warning("Technical retrieval: %s", diagnostic)
 
