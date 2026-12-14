@@ -1,10 +1,14 @@
 """Coordinates the backend components of the assessment workflow."""
 
 import logging
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
+from pathlib import Path
 from time import monotonic
 from typing import Literal
+from uuid import uuid4
 
 from backend.compatibility.assessment import assess
 from backend.compatibility.schema import AssessmentInput, AssessmentResult, EnvironmentalData, Outcome
@@ -19,6 +23,7 @@ from backend.document_search.download import download_pdf
 from backend.document_search.provenance import DocumentCandidate
 from backend.document_search.search import build_document_queries, search_documents
 from backend.environmental_data.climate import load_environment
+from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import (
     UnsafeAddress,
     cache_web_requests,
@@ -41,13 +46,17 @@ _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = Context
     "web_review_cache", default=None
 )
 _LOGGER = logging.getLogger(__name__)
+ProcessingStage = Literal["collection", "extraction", "environment", "compatibility", "reporting"]
 _REPEATED_MODEL_MESSAGE = "Please enter a more specific model or version, or select “I don't know”."
 
 
 class AssessmentWorkflow:
     """Keep one assessment's model and resumable document collection."""
 
-    def __init__(self, manufacturer: str | InitialAssessmentInput, model: str | None = None):
+    def __init__(
+        self, manufacturer: str | InitialAssessmentInput, model: str | None = None, *,
+        workspace: Path | None = None, on_stage: Callable[[ProcessingStage], None] | None = None,
+    ):
         self.initial_input = manufacturer if isinstance(manufacturer, InitialAssessmentInput) else None
         if isinstance(manufacturer, InitialAssessmentInput):
             if model is not None:
@@ -57,6 +66,8 @@ class AssessmentWorkflow:
             raise TypeError("The documentary workflow requires a model.")
         self.manufacturer = manufacturer
         self.model = model
+        self._workspace = workspace
+        self._on_stage = on_stage
         self.variant_status: Literal["not_specified", "specified", "unknown"] = "not_specified"
         self.pending_variants: tuple[DocumentVariant, ...] = ()
         self.search_status: Literal["pending", "completed", "partial", "technical_error"] = "pending"
@@ -71,7 +82,7 @@ class AssessmentWorkflow:
         self.assessment_result: AssessmentResult | None = None
         self.report: AssessmentReport | None = None
         self.outcome: Outcome | None = None
-        self.failure_stage: Literal["collection", "extraction", "environment", "compatibility", "reporting"] | None = None
+        self.failure_stage: ProcessingStage | None = None
         self._legal_failure = False
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
@@ -108,10 +119,16 @@ class AssessmentWorkflow:
         """Advance until clarification is required or extraction reaches an outcome."""
         if self.pending_variants or self.complete:
             return self.pending_variants
+        self._enter_stage("collection")
         current = model_comparison_key(self.model)
-        with cache_web_requests(self._web_cache), _cache_web_reviews(self._legal_cache):
+        with (
+            cache_web_requests(self._web_cache, cache_binary=self._workspace is None),
+            _cache_web_reviews(self._legal_cache),
+        ):
             while not self._collection.target_reached and (record := self._collection.next_candidate()):
+                check_cancelled()
                 document = self._process_candidate(record)
+                check_cancelled()
                 if document is None:
                     continue
                 for variant in document.identity.variants:
@@ -148,6 +165,7 @@ class AssessmentWorkflow:
             self.extraction_status = "skipped"
             return
         try:
+            self._enter_stage("extraction")
             self.extraction_result = extract_technical_requirements(
                 self.manufacturer, self.model, self.variant_status, self.documents,
             )
@@ -174,10 +192,12 @@ class AssessmentWorkflow:
             return
 
         location = initial.location
-        stage: Literal["environment", "compatibility", "reporting"] = "environment"
+        stage: ProcessingStage = "environment"
         try:
+            self._enter_stage(stage)
             self.environment = load_environment(location, initial.utc_date)
             stage = "compatibility"
+            self._enter_stage(stage)
             self.assessment_result = assess(AssessmentInput(
                 manufacturer=self.manufacturer,
                 model=self.model,
@@ -195,6 +215,7 @@ class AssessmentWorkflow:
                 self.failure_stage = stage
             elif self.outcome != "Unable to assess":
                 stage = "reporting"
+                self._enter_stage(stage)
                 self.report = generate_report(data, initial.local_date)
         except (ValueError, RuntimeError, OSError) as error:
             self.failure_stage = stage
@@ -205,6 +226,10 @@ class AssessmentWorkflow:
         self, choice: Literal["detected", "other", "unknown"], model: str | None = None
     ) -> tuple[DocumentVariant, ...]:
         """Apply a valid response and resume until the next pause or completion."""
+        self.apply_clarification(choice, model)
+        return self.advance()
+
+    def apply_clarification(self, choice: Literal["detected", "other", "unknown"], model: str | None = None) -> None:
         if not self.pending_variants:
             raise RuntimeError("No model clarification is pending.")
         if choice == "unknown":
@@ -226,7 +251,11 @@ class AssessmentWorkflow:
             self._legal_failure = False
             self._collection.change_model(model)
         self.pending_variants = ()
-        return self.advance()
+
+    def _enter_stage(self, stage: ProcessingStage) -> None:
+        check_cancelled()
+        if self._on_stage is not None:
+            self._on_stage(stage)
 
     def _process_candidate(self, record: CandidateRecord) -> AuthorizedDocument | None:
         """Process a candidate by performing or reusing legal and identity reviews."""
@@ -235,6 +264,11 @@ class AssessmentWorkflow:
             candidate = record.candidate
             try:
                 legal = run_legal_review(candidate.document_url, candidate.source_url)
+                check_cancelled()
+                if self._workspace is not None and legal.decision == "authorized" and legal.pdf:
+                    path = self._workspace / f"{uuid4().hex}.pdf"
+                    path.write_bytes(legal.pdf)
+                    legal = replace(legal, pdf=None, pdf_path=path)
             except UnsafeAddress:
                 _LOGGER.info("Skipping candidate whose URL could not be prepared for HTTPS.")
                 return None
@@ -256,7 +290,8 @@ class AssessmentWorkflow:
             identity = None
             started = monotonic()
             try:
-                if not legal.pdf or not legal.pdf_review or not legal.pdf_review.pages:
+                check_cancelled()
+                if not (legal.pdf or legal.pdf_path) or not legal.pdf_review or not legal.pdf_review.pages:
                     raise ValueError("Authorized PDF or page records are missing.")
                 identity = identify_document(self.manufacturer, self.model, legal.pdf_review.pages)
             except (ValueError, RuntimeError, OSError) as error:
@@ -284,6 +319,7 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
     if web_review.decision != "internal_review_required":
         return LegalReviewResult(web_review.decision, web_review)
 
+    check_cancelled()
     started = monotonic()
     try:
         download = download_pdf(document_url)
@@ -303,6 +339,7 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
             "verification_incomplete", web_review, download_error="document_url_mismatch"
         )
 
+    check_cancelled()
     pdf_review = interpret_pdf_review(web_review, download.url, download.pdf)
     return LegalReviewResult(
         pdf_review.decision,

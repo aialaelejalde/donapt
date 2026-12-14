@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from backend.compatibility.schema import ReportingData
 from backend.environmental_data.location import COUNTRY_NAMES
 from backend.integrations import openai
+from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import UnsafeAddress, validated_https_hostname
 from backend.settings import REPORTING_MODEL, REPORTING_OUTPUT_TOKENS, REPORTING_REASONING_EFFORT
 from backend.technical_extraction.catalogue import CATEGORIES, PARAMETERS
@@ -86,6 +87,7 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
     }
 
     for _ in range(2):
+        check_cancelled()
         try:
             response = openai.create_response(payload)
             output = openai.completed_output(response)

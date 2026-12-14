@@ -4,10 +4,12 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from time import monotonic
 
 from backend.document_identity.identity import DocumentIdentity
 from backend.document_search.provenance import DocumentCandidate, url_deduplication_key
+from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import UnsafeAddress, validated_https_hostname
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.settings import MATCHED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
@@ -26,6 +28,10 @@ class LegalReviewResult:
     pdf_review: PdfReview | None = None
     pdf: bytes | None = None
     document_url: str | None = None
+    pdf_path: Path | None = None
+
+    def read_pdf(self) -> bytes | None:
+        return self.pdf_path.read_bytes() if self.pdf_path is not None else self.pdf
 
 
 @dataclass(frozen=True)
@@ -105,6 +111,7 @@ class DocumentCollection:
         if self._reevaluate:
             return self._reevaluate.popleft()
         while True:
+            check_cancelled()
             if not self._candidates or self._submitted_count == MAX_REVIEWS_PER_QUERY:
                 self._candidates.clear()
                 query = next(self._queries, None)

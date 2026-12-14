@@ -11,6 +11,7 @@ from backend.integrations.openai import (
     OpenAIRequestError, completed_output, create_response, read_output_json, strict_object,
 )
 from backend.integrations.pdf_extraction import extract_pdf_pages
+from backend.integrations.processing_interruption import check_cancelled
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
 from backend.legal_review.page_selection import select_legal_pages
@@ -91,6 +92,7 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
 
         try:
             for turn in range(1, LEGAL_MAX_WEB_GENERATIONS + 1):
+                check_cancelled()
                 tools = [_READ_PAGES] if available_ids and turn < LEGAL_MAX_WEB_GENERATIONS else []
                 final_turn = turn == LEGAL_MAX_WEB_GENERATIONS
                 error_code = "generation_failed"

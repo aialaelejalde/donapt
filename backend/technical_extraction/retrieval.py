@@ -130,7 +130,7 @@ def _original_documents(
         reviewed = document.legal_review
         if (
             reviewed.decision != "authorized" or document.identity.status != "match"
-            or not reviewed.pdf or reviewed.pdf_review is None or not reviewed.pdf_review.pages
+            or not (reviewed.pdf or reviewed.pdf_path) or reviewed.pdf_review is None or not reviewed.pdf_review.pages
         ):
             raise RetrievalError("Expected authorized, identity-matched PDFs with extracted pages")
         pages = tuple(sorted(
@@ -152,7 +152,7 @@ def _with_tables(
     try:
         enriched, notices = temporary_process.run_timed(
             _reconstruct_tables, TECHNICAL_TABLE_TIMEOUT, original,
-            tuple(document.legal_review.pdf for document in documents),
+            tuple(document.legal_review.read_pdf() for document in documents),
         )
     except TimeoutError:
         diagnostics.append(f"Native table reconstruction timed out after {TECHNICAL_TABLE_TIMEOUT} s; using original text")

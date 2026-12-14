@@ -2,10 +2,13 @@
 
 import subprocess
 
+from backend.integrations.processing_interruption import check_cancelled
+
 from backend.settings import OCR_LANGUAGE
 
 
 def recognize_text(image: bytes, *, timeout: float) -> tuple[str | None, str | None]:
+    check_cancelled()
     try:
         result = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", OCR_LANGUAGE],

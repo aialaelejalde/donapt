@@ -11,6 +11,8 @@ from time import monotonic
 
 import requests
 
+from backend.integrations.processing_interruption import check_cancelled
+
 from backend.integrations.temporary_process import SafeWorkerError, WorkerError, run_timed
 from backend.settings import (
     OPENAI_CONNECT_TIMEOUT,
@@ -83,6 +85,7 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
         deadline = monotonic() + timeout
         # Prevent automatic redirects and cookie handling.
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
+            check_cancelled()
             with adapter.send(
                 request,
                 stream=True,

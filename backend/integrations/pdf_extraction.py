@@ -9,6 +9,7 @@ from unicodedata import category
 import pymupdf
 
 from backend.integrations.ocr import recognize_text
+from backend.integrations.processing_interruption import check_cancelled
 from backend.settings import (
     OCR_CORRUPTION_THRESHOLD,
     OCR_DOCUMENT_TIMEOUT,
@@ -38,6 +39,7 @@ def extract_pdf_pages(pdf: bytes) -> list[dict]:
         if not document.is_pdf:
             raise ValueError("Expected a PDF document.")
         for index in range(document.page_count):
+            check_cancelled()
             result = {"page": index + 1, "text": None, "origin": None, "error": None}
             pages.append(result)
             try:

@@ -1,8 +1,11 @@
 """Tests the complete assessment workflow and its lifecycle."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from threading import Barrier, Event
+from time import monotonic, sleep
 from unittest.mock import Mock, call
 
 import pymupdf
@@ -28,6 +31,7 @@ from backend.technical_extraction.schema import DocumentSource
 from backend.technical_extraction.validation import UnusableExtractionError, ValidationDiagnostic, validate_extraction
 from backend.workflow import run
 from backend.workflow.inputs import prepare_assessment_input
+from backend.workflow.lifecycle import EvaluationLifecycle
 from test_compatibility import requirement as compatibility_requirement
 
 
@@ -1159,3 +1163,272 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, id
     assert json.loads(payload["input"])["documents"] == [
         {"document_id": "doc_1", "pages": [{"page": 1, "text": "X100 Manual"}]},
     ]
+
+
+@pytest.fixture
+def lifecycle(tmp_path):
+    clock = Mock(return_value=100.0)
+    root = tmp_path / "evaluations"
+    manager = EvaluationLifecycle(root, clock=clock)
+    try:
+        yield manager, clock, root
+    finally:
+        manager.close()
+
+
+def _wait_for(check):
+    deadline = monotonic() + 15
+    while monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        sleep(0.01)
+    pytest.fail("The evaluation did not reach the expected condition.")
+
+
+def _wait_state(manager, session, evaluation, state):
+    def matching():
+        snapshot = manager.snapshot(session, evaluation)
+        return snapshot if snapshot.state == state else None
+
+    return _wait_for(matching)
+
+
+def test_lifecycle_observes_five_stages_and_cleans_document_files_after_reporting(
+    lifecycle, form, integrated_backend,
+):
+    manager, _, root = lifecycle
+    services = integrated_backend
+    ready = Event()
+    observed = []
+    initial = _initial_input(form)
+    session = "owner"
+    original_search = list(services.search.side_effect)
+
+    def track(stage, operation):
+        def run_operation(*args, **kwargs):
+            assert ready.wait(15)
+            observed.append(manager.snapshot(session, evaluation.id).stage)
+            if stage == "extraction":
+                document, = args[3]
+                assert document.legal_review.pdf is None
+                assert document.legal_review.pdf_path.parent == workspace
+                assert document.legal_review.read_pdf() == PDF
+            return operation(*args, **kwargs)
+
+        return run_operation
+
+    searches = iter(original_search)
+    services.search.side_effect = track("collection", lambda *_: next(searches))
+    for service, stage in ((services.extract, "extraction"), (services.environment, "environment"),
+                           (services.assess, "compatibility"), (services.report, "reporting")):
+        operation = service.side_effect
+        if stage == "extraction":
+            result = service.return_value
+            operation = lambda *args: result
+        service.side_effect = track(stage, operation)
+
+    evaluation = manager.start(session, initial)
+    workspace = root / f"assessment-{evaluation.id}"
+    ready.set()
+    completed = _wait_state(manager, session, evaluation.id, "completed")
+
+    stages = list(dict.fromkeys(observed))
+    assert stages == ["collection", "extraction", "environment", "compatibility", "reporting"]
+    assert completed.report is not None
+    assert not workspace.exists()
+    with pytest.raises(RuntimeError, match="not available for review"):
+        manager.review(session, evaluation.id)
+
+
+def test_lifecycle_clarification_is_session_bound_and_consumed_once(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    services.identity.return_value = _match_with_variants("X100-A")
+    evaluation = manager.start("owner", _initial_input(form))
+    paused = _wait_state(manager, "owner", evaluation.id, "awaiting_clarification")
+    assert paused.model_options == ("X100-A",)
+    assert paused.clarification_id
+    with pytest.raises(KeyError):
+        manager.answer("other", evaluation.id, paused.clarification_id, "unknown")
+    with pytest.raises(RuntimeError, match="active evaluation"):
+        manager.start("owner", _initial_input(form))
+    with pytest.raises(ValueError):
+        manager.answer("owner", evaluation.id, paused.clarification_id, "detected", "not offered")
+    assert manager.snapshot("owner", evaluation.id) == paused
+    barrier = Barrier(2)
+
+    def answer():
+        barrier.wait(timeout=15)
+        try:
+            return manager.answer("owner", evaluation.id, paused.clarification_id, "unknown").state
+        except RuntimeError:
+            return "duplicate"
+
+    with ThreadPoolExecutor(2) as pool:
+        replies = [pool.submit(answer) for _ in range(2)]
+        assert sorted(reply.result(timeout=15) for reply in replies) == ["duplicate", "running"]
+    completed = _wait_state(manager, "owner", evaluation.id, "completed")
+    assert completed.clarification_id is None and completed.report.model == "X100"
+    services.extract.assert_called_once()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "abandon"])
+def test_lifecycle_stops_after_inflight_extraction_and_cleans_safely(lifecycle, form, integrated_backend, stop):
+    manager, clock, root = lifecycle
+    services = integrated_backend
+    entered, release = Event(), Event()
+    initial = _initial_input(form)
+
+    def blocked_extract(*args):
+        entered.set()
+        assert release.wait(15)
+        assert args[3][0].legal_review.read_pdf() == PDF
+        return services.extract.return_value
+
+    services.extract.side_effect = blocked_extract
+    evaluation = manager.start("owner", initial)
+    workspace = root / f"assessment-{evaluation.id}"
+    try:
+        assert entered.wait(15)
+        assert list(workspace.glob("*.pdf"))
+        clock.return_value += 7200
+        manager.expire()
+        assert manager.snapshot("owner", evaluation.id).state == "running"
+        with pytest.raises(KeyError):
+            manager.snapshot("other", evaluation.id)
+        stopped = getattr(manager, stop)("owner", evaluation.id)
+        assert stopped.state == ("cancelled" if stop == "cancel" else "abandoned")
+        assert workspace.exists()
+        with pytest.raises(RuntimeError, match="active evaluation"):
+            manager.start("owner", initial)
+    finally:
+        release.set()
+    _wait_for(lambda: not workspace.exists())
+    services.environment.assert_not_called()
+    services.report.assert_not_called()
+    if stop == "cancel":
+        assert manager.review("owner", evaluation.id) == initial.original_form
+    else:
+        with pytest.raises(KeyError):
+            manager.snapshot("owner", evaluation.id)
+
+
+def test_lifecycle_discards_late_report_and_does_not_affect_another_session(lifecycle, form, integrated_backend):
+    manager, _, root = lifecycle
+    services = integrated_backend
+    entered, release = Event(), Event()
+    candidate = next(services.search.side_effect)[0]
+    services.search.side_effect = lambda *_: [candidate]
+    original_report = services.report.side_effect
+
+    def late_report(data, date):
+        report = original_report(data, date)
+        if data.model == "X100":
+            entered.set()
+            assert release.wait(15)
+        return report
+
+    services.report.side_effect = late_report
+    one = manager.start("one", _initial_input(form))
+    two = manager.start("two", replace(_initial_input(form), model="X200"))
+    first_path = root / f"assessment-{one.id}"
+    try:
+        assert entered.wait(15)
+        manager.cancel("one", one.id)
+        completed = _wait_state(manager, "two", two.id, "completed")
+        assert completed.report.model == "X200"
+        assert first_path.exists()
+    finally:
+        release.set()
+    _wait_for(lambda: not first_path.exists())
+    assert manager.snapshot("one", one.id).report is None
+    assert manager.snapshot("two", two.id).report is completed.report
+
+
+def test_lifecycle_cancelled_clarification_discards_documents_but_keeps_form(lifecycle, form, integrated_backend):
+    manager, _, root = lifecycle
+    integrated_backend.identity.return_value = _match_with_variants("X100-A")
+    initial = _initial_input(form)
+    evaluation = manager.start("owner", initial)
+    paused = _wait_state(manager, "owner", evaluation.id, "awaiting_clarification")
+    workspace = root / f"assessment-{evaluation.id}"
+    assert list(workspace.glob("*.pdf"))
+
+    cancelled = manager.cancel("owner", evaluation.id)
+
+    assert cancelled.state == "cancelled" and cancelled.clarification_id is None
+    assert manager.review("owner", evaluation.id) == initial.original_form
+    assert not workspace.exists()
+    with pytest.raises(RuntimeError, match="no longer pending"):
+        manager.answer("owner", evaluation.id, paused.clarification_id, "unknown")
+    integrated_backend.extract.assert_not_called()
+
+
+def test_lifecycle_cancellation_prevents_report_provider_retry(lifecycle, form, integrated_backend):
+    manager, _, root = lifecycle
+    entered, release = Event(), Event()
+
+    def failed_request(_request):
+        entered.set()
+        assert release.wait(15)
+        raise RuntimeError("The first request failed.")
+
+    integrated_backend.write.side_effect = failed_request
+    evaluation = manager.start("owner", _initial_input(form))
+    try:
+        assert entered.wait(15)
+        assert manager.cancel("owner", evaluation.id).state == "cancelled"
+    finally:
+        release.set()
+    workspace = root / f"assessment-{evaluation.id}"
+    _wait_for(lambda: not workspace.exists())
+    integrated_backend.write.assert_called_once()
+    assert manager.snapshot("owner", evaluation.id).report is None
+
+
+@pytest.mark.parametrize(("state", "lifetime"), [
+    ("awaiting_clarification", 1800), ("failed", 1800), ("unable_to_assess", 1800), ("completed", 3600),
+])
+def test_lifecycle_expiration_counts_only_explicit_activity(lifecycle, form, integrated_backend, state, lifetime):
+    manager, clock, root = lifecycle
+    services = integrated_backend
+    if state == "awaiting_clarification":
+        services.identity.return_value = _match_with_variants("X100-A")
+    elif state == "failed":
+        services.write.side_effect = RuntimeError("Report wording failed.")
+    elif state == "unable_to_assess":
+        services.search.side_effect = [[], [], [], []]
+    evaluation = manager.start("owner", _initial_input(form))
+    snapshot = _wait_state(manager, "owner", evaluation.id, state)
+    workspace = root / f"assessment-{evaluation.id}"
+    assert workspace.exists() == (state in ("awaiting_clarification", "failed"))
+
+    clock.return_value += lifetime - 1
+    if state in ("failed", "unable_to_assess"):
+        assert manager.review("owner", evaluation.id) == _initial_input(form).original_form
+    else:
+        assert manager.touch("owner", evaluation.id) == snapshot
+    clock.return_value += lifetime - 1
+    assert manager.snapshot("owner", evaluation.id) == snapshot
+    clock.return_value += 1
+    manager.expire()
+    with pytest.raises(KeyError):
+        manager.snapshot("owner", evaluation.id)
+    assert not workspace.exists()
+
+
+def test_server_startup_cleans_only_managed_residual_workspaces(tmp_path):
+    from backend.app import start_backend
+
+    residual = tmp_path / ("assessment-" + "0" * 32)
+    residual.mkdir()
+    (residual / "old.pdf").write_bytes(PDF)
+    unrelated = tmp_path / "keep"
+    unrelated.mkdir()
+    manager = start_backend(tmp_path)
+    try:
+        assert not residual.exists()
+        assert unrelated.is_dir()
+    finally:
+        manager.close()

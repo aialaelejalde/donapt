@@ -10,6 +10,8 @@ from time import monotonic
 
 import requests
 
+from backend.integrations.processing_interruption import check_cancelled
+
 from backend.settings import (
     OPEN_METEO_ARCHIVE_MAX_RESPONSE_BYTES,
     OPEN_METEO_GEOCODING_MAX_RESPONSE_BYTES,
@@ -50,6 +52,7 @@ def _get_json(url: str, params: dict, max_bytes: int) -> dict:
     deadline = monotonic() + WEB_REQUEST_TIMEOUT
     try:
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
+            check_cancelled()
             with adapter.send(request, stream=True, timeout=WEB_REQUEST_TIMEOUT, verify=True, proxies={}) as response:
                 if not 200 <= response.status_code < 300:
                     raise OpenMeteoError(f"Open-Meteo returned HTTP {response.status_code}.")

@@ -10,6 +10,8 @@ from time import monotonic
 
 import requests
 
+from backend.integrations.processing_interruption import check_cancelled
+
 from backend.settings import EXA_MAX_RESPONSE_BYTES, EXA_NUM_RESULTS, WEB_REQUEST_TIMEOUT
 
 EXA_URL = "https://api.exa.ai/search"
@@ -31,6 +33,7 @@ def search_exa(query: str) -> list[dict]:
 
         # Send directly through the adapter so redirects are not followed.
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
+            check_cancelled()
             with adapter.send(
                 request, stream=True, timeout=WEB_REQUEST_TIMEOUT, verify=True, proxies={}
             ) as response:

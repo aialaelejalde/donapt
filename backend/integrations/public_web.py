@@ -14,6 +14,7 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import requests
 
+from backend.integrations.processing_interruption import check_cancelled
 from backend.settings import WEB_MAX_HTML_BYTES, WEB_MAX_PDF_BYTES, WEB_MAX_REDIRECTS
 
 IPV6_TRANSLATION_NETWORKS = (ip_network("64:ff9b::/96"), ip_network("64:ff9b:1::/48"))
@@ -34,6 +35,7 @@ class PageResponse:
 _evaluation_cache: ContextVar[dict[tuple[str, bool], PageResponse | str] | None] = ContextVar(
     "web_evaluation_cache", default=None
 )
+_cache_binary: ContextVar[bool] = ContextVar("web_cache_binary", default=True)
 
 
 class UnsafeAddress(requests.RequestException):
@@ -241,7 +243,7 @@ class PublicWeb:
                 and response.content_type == "application/pdf"
                 and response.error == "unsupported_content_type"):
             cache[html_key] = response
-        else:
+        elif _cache_binary.get() or not isinstance(response, PageResponse) or response.pdf is None:
             cache[key] = response
         return response
 
@@ -249,6 +251,7 @@ class PublicWeb:
         """Read one response or return its redirect location."""
         deadline = monotonic() + self.timeout
         adapter = self.session.get_adapter(request.url)
+        check_cancelled()
         try:
             with adapter.send(
                 request, stream=True, timeout=self.timeout, verify=True, proxies={}
@@ -322,18 +325,20 @@ class PublicWeb:
 
 
 @contextmanager
-def cache_web_requests(cache: dict[tuple[str, bool], PageResponse | str] | None = None):
+def cache_web_requests(cache: dict[tuple[str, bool], PageResponse | str] | None = None, *, cache_binary: bool = True):
     """Reuse web responses when pausing and resuming document searches."""
     owned = cache is None
     if owned:
         cache = {}
     token = _evaluation_cache.set(cache)
+    binary_token = _cache_binary.set(cache_binary)
     try:
         yield
     finally:
         if owned:
             cache.clear()
         _evaluation_cache.reset(token)
+        _cache_binary.reset(binary_token)
 
 
 @contextmanager

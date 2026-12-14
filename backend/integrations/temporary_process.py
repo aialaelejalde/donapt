@@ -11,6 +11,8 @@ from multiprocessing.connection import Connection
 from time import monotonic
 from typing import TypeVar
 
+from backend.integrations.processing_interruption import check_cancelled
+
 
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +29,7 @@ class SafeWorkerError(RuntimeError):
 
 def run_timed(operation: Callable[..., _T], timeout: float, *args) -> _T:
     """Run an operation in a separate process with a time limit."""
+    check_cancelled()
     deadline = monotonic() + timeout
     parent, child = socket.socketpair()
     with parent, child, ExitStack() as startup:
