@@ -1,6 +1,7 @@
 """Tests the complete assessment workflow and its lifecycle."""
 
 import json
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import Mock, call
 
@@ -13,16 +14,21 @@ from backend.document_identity.identity import DocumentIdentity, DocumentVariant
 from backend.document_search import search as document_search
 from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate
+from backend.environmental_data import climate
 from backend.environmental_data.location import Location
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
+from backend.integrations.open_meteo import OpenMeteoError
 from backend.integrations.temporary_process import SafeWorkerError
 from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.legal_review.validator import OPERATIONS
+from backend.reporting import generator
 from backend.technical_extraction import extraction
+from backend.technical_extraction.schema import DocumentSource
 from backend.technical_extraction.validation import UnusableExtractionError, ValidationDiagnostic, validate_extraction
 from backend.workflow import run
 from backend.workflow.inputs import prepare_assessment_input
+from test_compatibility import requirement as compatibility_requirement
 
 
 PRIMARY = "https://publisher.example/catalog"
@@ -94,6 +100,205 @@ def test_backend_rejects_invalid_visible_answers(form, field, value):
 def test_start_time_requires_explicit_offset(form):
     with pytest.raises(ValueError, match="UTC offset"):
         prepare_assessment_input(form, started_at=STARTED_AT.replace(tzinfo=None))
+
+
+@pytest.fixture
+def integrated_backend(monkeypatch, extraction_stage):
+    services = Mock()
+    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    services.search.side_effect = [[candidate], [], [], []]
+    services.legal.return_value = run.LegalReviewResult(
+        "authorized", WebReview("internal_review_required", None, {}),
+        pdf_review=PdfReview("authorized", pages=PAGES), pdf=PDF, document_url=DOWNLOAD_URL,
+    )
+    services.identity.return_value = MATCH
+    extraction_stage.return_value = replace(
+        extraction_stage.return_value,
+        requirements=(compatibility_requirement(evidence=[
+            {"document_id": "doc_1", "page": 1, "quote": "Use 50 to less than 60 Hz."},
+        ]),),
+        sources=(DocumentSource(document_id="doc_1", title="Device manual", title_type="descriptive", evidence=[]),),
+        document_urls=(("doc_1", DOWNLOAD_URL),),
+    )
+    services.attach_mock(extraction_stage, "extract")
+
+    def wording(request):
+        data = json.loads(request["input"])
+        names = data["predefined_public_names"]
+        response = {
+            "equipment_description": None,
+            "assessment_summary": "Review the equipment and facility before donation.",
+            "findings": {
+                row["requirement_id"]: {
+                    "name": None if row["requirement_id"] in names else "Equipment requirement",
+                    "equipment_requirements": "Follow the manual.",
+                    "assessment": "Check the facility supply.",
+                }
+                for row in data["reporting_data"]["findings"]
+            },
+            "recommended_actions": [],
+        }
+        return {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(response)}]},
+        ]}
+
+    services.write.side_effect = wording
+    services.environment.side_effect = climate.load_environment
+    services.assess.side_effect = run.assess
+    services.report.side_effect = run.generate_report
+    monkeypatch.setattr(run, "search_documents", services.search)
+    monkeypatch.setattr(run, "run_legal_review", services.legal)
+    monkeypatch.setattr(run, "identify_document", services.identity)
+    monkeypatch.setattr(run, "load_environment", services.environment)
+    monkeypatch.setattr(climate, "fetch_archive", services.archive)
+    monkeypatch.setattr(run, "assess", services.assess)
+    monkeypatch.setattr(run, "generate_report", services.report)
+    monkeypatch.setattr(generator.openai, "create_response", services.write)
+    return services
+
+
+def _initial_input(form, *, location=None, frequency="50"):
+    return prepare_assessment_input(form | {
+        "manufacturer": "Acme", "model": "X100", "electricity_supply": "reliable",
+        "equipment_condition": "used_functional",
+        "voltage": "230", "frequency": frequency, "equipment_notes": "",
+    }, started_at=STARTED_AT, location=location)
+
+
+def test_full_workflow_sequences_stages_and_uses_effective_model_and_dates(form, integrated_backend):
+    services = integrated_backend
+    candidates = next(services.search.side_effect)
+    services.search.side_effect = [candidates, [], [], [], []]
+    services.identity.side_effect = [_match_with_variants("X100-A"), MATCH]
+    services.archive.side_effect = OpenMeteoError("Archive unavailable")
+    location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
+                        latitude=43.26, longitude=-2.93, elevation=19)
+    initial = _initial_input(form, location=location)
+    workflow = run.AssessmentWorkflow(initial)
+    extract = services.extract.return_value
+
+    def extract_after_collection(*args):
+        assert workflow.collection_complete and not workflow.complete
+        return extract
+
+    services.extract.side_effect = extract_after_collection
+    assert [option.name for option in workflow.advance()] == ["X100-A"]
+    assert not workflow.collection_complete and not workflow.complete
+    services.extract.assert_not_called()
+    services.environment.assert_not_called()
+    assert workflow.respond_to_clarification("detected", "X100-A") == ()
+
+    assert workflow.complete and workflow.collection_complete
+    assert initial.model == "X100" and workflow.report.model == "X100-A"
+    assert workflow.variant_status == "specified"
+    assert workflow.report.assessment_date == initial.local_date
+    services.legal.assert_called_once()
+    services.extract.assert_called_once_with("Acme", "X100-A", "specified", workflow.documents)
+    services.environment.assert_called_once_with(location, initial.utc_date)
+    _, _, start, end = services.archive.call_args.args
+    assert (start.isoformat(), end.isoformat()) == ("2021-11-01", "2026-10-31")
+    assert workflow.environment.altitude_m == 19
+    assert workflow.environment.outdoor_temperature_c is None
+    assert workflow.outcome == "Further assessment required"
+    assert [(source.title, source.url) for source in workflow.report.sources] == [("Device manual", DOWNLOAD_URL)]
+    calls = [name for name, _, _ in services.mock_calls if name in {"extract", "environment", "assess", "report"}]
+    assert calls == ["extract", "environment", "assess", "report"]
+    assert workflow.advance() == ()
+    services.report.assert_called_once()
+
+
+@pytest.mark.parametrize(("cause", "outcome"), [
+    ("none", "Unable to assess"), ("unverified", "Unable to assess"),
+    ("search", "Something went wrong"), ("legal", "Something went wrong"),
+    ("identity", "Something went wrong"),
+])
+def test_full_workflow_distinguishes_documentary_absence_from_failures(form, integrated_backend, cause, outcome):
+    services = integrated_backend
+    if cause == "none":
+        services.search.side_effect = [[], [], [], []]
+    elif cause == "search":
+        services.search.side_effect = [[], OSError("Search failed"), [], []]
+    elif cause in ("legal", "unverified"):
+        decision = "technical_unavailable" if cause == "legal" else "verification_incomplete"
+        services.legal.return_value = run.LegalReviewResult(decision, WebReview(decision, None, {}))
+    else:
+        services.identity.side_effect = RuntimeError("Identity failed")
+
+    workflow = run.AssessmentWorkflow(_initial_input(form))
+    assert workflow.advance() == ()
+    assert workflow.complete and workflow.collection_complete
+    assert workflow.outcome == outcome
+    assert workflow.document_collection_incomplete_due_to_error == (outcome == "Something went wrong")
+    assert workflow.report is None
+    services.extract.assert_not_called()
+    services.environment.assert_not_called()
+    services.report.assert_not_called()
+
+
+@pytest.mark.parametrize(("partial", "frequency", "outcome"), [
+    (False, "50", "No incompatibilities identified"),
+    (True, "50", "Further assessment required"),
+    (True, "60", "Incompatibilities identified"),
+])
+def test_full_workflow_does_not_penalize_a_clean_search_with_one_document(
+    form, integrated_backend, partial, frequency, outcome,
+):
+    services = integrated_backend
+    if partial:
+        candidate = next(services.search.side_effect)[0]
+        services.search.side_effect = [[candidate], RuntimeError("Search interrupted"), [], []]
+    workflow = run.AssessmentWorkflow(_initial_input(form, frequency=frequency))
+    workflow.advance()
+
+    assert len(workflow.documents) == 1
+    assert workflow.outcome == outcome
+    assert workflow.report is not None
+    assert bool(workflow.assessment_result.reporting_data.limitations) == partial
+    assert services.assess.call_args.args[0].document_collection_incomplete_due_to_error == partial
+    services.archive.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["extraction", "compatibility", "reporting", "no_usable_findings"])
+def test_full_workflow_does_not_publish_an_unusable_report(form, integrated_backend, stage):
+    services = integrated_backend
+    if stage == "extraction":
+        services.extract.side_effect = RuntimeError("Extraction failed.")
+    elif stage == "compatibility":
+        services.assess.side_effect = RuntimeError("Compatibility failed.")
+    elif stage == "reporting":
+        services.write.side_effect = RuntimeError("Report wording failed.")
+    else:
+        services.extract.return_value = replace(services.extract.return_value, requirements=())
+
+    workflow = run.AssessmentWorkflow(_initial_input(form))
+    workflow.advance()
+
+    assert workflow.complete and workflow.collection_complete
+    assert workflow.report is None
+    if stage == "no_usable_findings":
+        assert workflow.outcome == "Unable to assess" and workflow.failure_stage is None
+    else:
+        assert workflow.outcome == "Something went wrong" and workflow.failure_stage == stage
+    if stage == "reporting":
+        assert workflow.assessment_result.reporting_data.outcome == "No incompatibilities identified"
+        services.report.assert_called_once()
+    else:
+        services.report.assert_not_called()
+
+
+def test_full_workflow_no_usable_findings_after_partial_collection_is_a_technical_error(form, integrated_backend):
+    services = integrated_backend
+    candidates = next(services.search.side_effect)
+    services.search.side_effect = [candidates, RuntimeError("Search interrupted"), [], []]
+    services.extract.return_value = replace(services.extract.return_value, requirements=())
+
+    workflow = run.AssessmentWorkflow(_initial_input(form))
+    workflow.advance()
+
+    assert workflow.outcome == "Something went wrong"
+    assert workflow.assessment_result.reporting_data.outcome == workflow.outcome
+    assert workflow.report is None
+    services.report.assert_not_called()
 
 
 @pytest.fixture(autouse=True)
@@ -897,7 +1102,7 @@ def test_identity_failure_history_does_not_leak_into_another_model_round():
         assert documents.identity_failures == ()
 
 
-def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, extraction_stage, identity_count):
+def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, identity_count, form):
     denied_url = "https://publisher.example/denied.pdf"
     candidates = [DocumentCandidate(url, PRIMARY, "observed_link") for url in (denied_url, DOWNLOAD_URL)]
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[candidates, [], [], []]))
@@ -911,7 +1116,9 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, ex
             operations = [{"operation": operation, "status": "RESTRICTED" if operation == "AI_PROCESSING" else "ALLOWED"}
                           for operation in OPERATIONS]
             return run.LegalReviewResult("restricted", web, pdf_review=PdfReview("restricted", operations))
-        return run.LegalReviewResult("authorized", web, pdf_review=PdfReview("authorized", pages=PAGES), pdf=document)
+        return run.LegalReviewResult(
+            "authorized", web, pdf_review=PdfReview("authorized", pages=PAGES), pdf=document, document_url=url,
+        )
 
     monkeypatch.setattr(run, "run_legal_review", legal)
     monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
@@ -933,10 +1140,16 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, ex
     monkeypatch.setattr(document_identity, "create_response", identify)
     monkeypatch.setattr(extraction, "run_timed", generate)
 
-    assessment = finish_assessment()
+    report = Mock()
+    monkeypatch.setattr(run, "generate_report", report)
+    assessment = run.AssessmentWorkflow(_initial_input(form))
+    assert assessment.advance() == ()
 
+    assert assessment.complete and assessment.outcome == "Unable to assess"
+    report.assert_not_called()
     assert assessment.extraction_status == "completed"
     assert assessment.extraction_error is None
+    assert assessment.extraction_result.document_urls == (("doc_1", DOWNLOAD_URL),)
     assert all(item.value == "unknown" for item in assessment.extraction_result.requirements)
     assert [doc.candidate.document_url for doc in assessment.documents] == [DOWNLOAD_URL]
     identity_count.assert_called_once_with(identify.call_args.args[0])

@@ -78,6 +78,7 @@ class AssessmentInput:
     locality_id: str | None = None
     environment: EnvironmentalData | None = None
     document_urls: tuple[tuple[str, str], ...] = ()
+    document_collection_incomplete_due_to_error: bool = False
 
 
 @dataclass(frozen=True)

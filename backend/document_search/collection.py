@@ -115,7 +115,7 @@ class DocumentCollection:
                 started = monotonic()
                 try:
                     self._candidates.extend(self._search(query_text, self._model))
-                except (RuntimeError, ValueError) as error:
+                except (RuntimeError, ValueError, OSError) as error:
                     self.failed_queries += 1
                     _LOGGER.warning("Document search query %d failed: %s", self._query_number, error)
                 else:

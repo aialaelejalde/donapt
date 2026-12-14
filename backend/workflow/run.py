@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from time import monotonic
 from typing import Literal
 
+from backend.compatibility.assessment import assess
+from backend.compatibility.schema import AssessmentInput, AssessmentResult, EnvironmentalData, Outcome
 from backend.document_identity.identity import DocumentVariant, identify_document, model_comparison_key
 from backend.document_search.collection import (
     AuthorizedDocument,
@@ -16,6 +18,7 @@ from backend.document_search.collection import (
 from backend.document_search.download import download_pdf
 from backend.document_search.provenance import DocumentCandidate
 from backend.document_search.search import build_document_queries, search_documents
+from backend.environmental_data.climate import load_environment
 from backend.integrations.public_web import (
     UnsafeAddress,
     cache_web_requests,
@@ -28,8 +31,11 @@ from backend.legal_review.interpreter import (
     interpret_pdf_review,
     interpret_web_review,
 )
+from backend.reporting.generator import generate_report
+from backend.reporting.report import AssessmentReport
 from backend.technical_extraction.extraction import extract_technical_requirements
 from backend.technical_extraction.validation import UnusableExtractionError, ValidatedExtraction, ValidationDiagnostic
+from backend.workflow.inputs import InitialAssessmentInput
 
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
@@ -41,7 +47,14 @@ _REPEATED_MODEL_MESSAGE = "Please enter a more specific model or version, or sel
 class AssessmentWorkflow:
     """Keep one assessment's model and resumable document collection."""
 
-    def __init__(self, manufacturer: str, model: str):
+    def __init__(self, manufacturer: str | InitialAssessmentInput, model: str | None = None):
+        self.initial_input = manufacturer if isinstance(manufacturer, InitialAssessmentInput) else None
+        if isinstance(manufacturer, InitialAssessmentInput):
+            if model is not None:
+                raise TypeError("The initial assessment input already contains the model.")
+            manufacturer, model = manufacturer.manufacturer, manufacturer.model
+        elif model is None:
+            raise TypeError("The documentary workflow requires a model.")
         self.manufacturer = manufacturer
         self.model = model
         self.variant_status: Literal["not_specified", "specified", "unknown"] = "not_specified"
@@ -51,7 +64,15 @@ class AssessmentWorkflow:
         self.extraction_result: ValidatedExtraction | None = None
         self.extraction_error: str | None = None
         self.extraction_diagnostics: tuple[ValidationDiagnostic, ...] = ()
+        self.collection_complete = False
+        self.document_collection_incomplete_due_to_error = False
         self.complete = False
+        self.environment: EnvironmentalData | None = None
+        self.assessment_result: AssessmentResult | None = None
+        self.report: AssessmentReport | None = None
+        self.outcome: Outcome | None = None
+        self.failure_stage: Literal["collection", "extraction", "environment", "compatibility", "reporting"] | None = None
+        self._legal_failure = False
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
         self._offered: dict[str, set[str]] = {}
@@ -64,7 +85,7 @@ class AssessmentWorkflow:
     @property
     def documents(self) -> tuple[AuthorizedDocument, ...]:
         """Provide documents for extraction only after collection is complete."""
-        if not self.complete:
+        if not self.collection_complete:
             raise RuntimeError("Document collection is not complete.")
         return self._collection.matches
 
@@ -110,12 +131,22 @@ class AssessmentWorkflow:
             self.search_status = "partial"
         else:
             self.search_status = "technical_error"
-        self.complete = True
+        self.document_collection_incomplete_due_to_error = not self._collection.target_reached and bool(
+            self._collection.failed_queries or self._legal_failure or self.identity_failures
+        )
+        self.collection_complete = True
         self._web_cache.clear()
         self._legal_cache.clear()
+        self._extract()
+        if self.initial_input is not None:
+            self._evaluate(self.initial_input)
+        self.complete = True
+        return ()
+
+    def _extract(self) -> None:
         if not self.documents:
             self.extraction_status = "skipped"
-            return ()
+            return
         try:
             self.extraction_result = extract_technical_requirements(
                 self.manufacturer, self.model, self.variant_status, self.documents,
@@ -128,7 +159,47 @@ class AssessmentWorkflow:
             _LOGGER.warning("Technical extraction failed: %s", error)
         else:
             self.extraction_status = "completed" if self.extraction_result is not None else "skipped"
-        return ()
+
+    def _evaluate(self, initial: InitialAssessmentInput) -> None:
+        if self.extraction_status == "technical_error":
+            self.failure_stage = "extraction"
+            self.outcome = "Something went wrong"
+            return
+        if self.extraction_result is None:
+            if self.document_collection_incomplete_due_to_error:
+                self.failure_stage = "collection"
+                self.outcome = "Something went wrong"
+            else:
+                self.outcome = "Unable to assess"
+            return
+
+        location = initial.location
+        stage: Literal["environment", "compatibility", "reporting"] = "environment"
+        try:
+            self.environment = load_environment(location, initial.utc_date)
+            stage = "compatibility"
+            self.assessment_result = assess(AssessmentInput(
+                manufacturer=self.manufacturer,
+                model=self.model,
+                variant_status=self.variant_status,
+                extraction=self.extraction_result,
+                answers=initial.answers,
+                locality_id=location.locality_id if location is not None else None,
+                environment=self.environment,
+                document_urls=self.extraction_result.document_urls,
+                document_collection_incomplete_due_to_error=self.document_collection_incomplete_due_to_error,
+            ))
+            data = self.assessment_result.reporting_data
+            self.outcome = data.outcome
+            if self.outcome == "Something went wrong":
+                self.failure_stage = stage
+            elif self.outcome != "Unable to assess":
+                stage = "reporting"
+                self.report = generate_report(data, initial.local_date)
+        except (ValueError, RuntimeError, OSError) as error:
+            self.failure_stage = stage
+            self.outcome = "Something went wrong"
+            _LOGGER.warning("Assessment %s failed: %s", stage, type(error).__name__)
 
     def respond_to_clarification(
         self, choice: Literal["detected", "other", "unknown"], model: str | None = None
@@ -152,6 +223,7 @@ class AssessmentWorkflow:
             self._accepted_models.add(key)
             self.variant_status = "specified"
             self._variants.clear()
+            self._legal_failure = False
             self._collection.change_model(model)
         self.pending_variants = ()
         return self.advance()
@@ -166,7 +238,15 @@ class AssessmentWorkflow:
             except UnsafeAddress:
                 _LOGGER.info("Skipping candidate whose URL could not be prepared for HTTPS.")
                 return None
+            except (ValueError, RuntimeError, OSError) as error:
+                _LOGGER.warning("Legal review failed: %s", type(error).__name__)
+                legal = LegalReviewResult(
+                    "technical_unavailable",
+                    WebReview("technical_unavailable", None, {}, error_code="legal_review_failed"),
+                )
             self._collection.record_legal_review(record, legal)
+        if legal.decision == "technical_unavailable":
+            self._legal_failure = True
         if legal.decision != "authorized":
             return None
         failure = None

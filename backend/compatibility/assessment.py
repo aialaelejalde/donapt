@@ -50,7 +50,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
             deterministic[key] = finding
 
     limitations = ()
-    if extraction.retrieval_diagnostics or any(
+    if inputs.document_collection_incomplete_due_to_error or extraction.retrieval_diagnostics or any(
         item.location != "conflict_group" for item in extraction.diagnostics
     ):
         limitations += ("Some technical documentation could not be fully verified.",)
@@ -98,7 +98,10 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
         if has_notes and unidentified:
             limitations += ("The check for conflicts with the additional information was incomplete.",)
 
-    outcome = result.summarize(findings, assignments, requirements, limitations, technical_failure)
+    outcome = result.summarize(
+        findings, assignments, requirements, limitations,
+        technical_failure or inputs.document_collection_incomplete_due_to_error,
+    )
     reporting_data = _prepare_reporting_data(inputs, requirements, assignments, evidence, answers, environment,
                              findings, outcome, limitations, condition_id)
     trace = _prepare_trace(inputs, requirements, assignments, evidence, findings, originals)
