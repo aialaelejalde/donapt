@@ -229,6 +229,7 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
         web_review,
         pdf_review=pdf_review,
         pdf=download.pdf if pdf_review.decision == "authorized" else None,
+        document_url=download.url if pdf_review.decision == "authorized" else None,
     )
 
 

@@ -290,7 +290,7 @@ When the technical workflow needs the user to confirm the equipment model or ver
 - Show the title and instruction from Section 7.4.
 - Display a required vertical radio group with the model or version options supported by sources, followed by `Other model or version` and `I don't know`.
 - Do not select any option automatically.
-- If the user selects Other model or version, show a required text field labelled `Model or version`, without a placeholder. Show the help text from Section 7.4 below it.
+- If the user selects Other model or version, show a required text field labelled `Full model name`, without a placeholder. Show the help text from Section 7.4 below it.
 - Continue validates the selected option and the additional field when visible. Show the standard required-field error for missing answers.
 - Continue resumes the assessment automatically without another review step.
 - If the user provides another model or version, start a new document search for the corrected information.

@@ -24,6 +24,13 @@ OPENAI_TOKEN_COUNT_URL = f"{OPENAI_URL}/input_tokens"
 _LOGGER = logging.getLogger(__name__)
 
 
+class OpenAIRequestError(SafeWorkerError):
+    def __init__(self, message: str, code: str, status: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
 def create_response(payload: dict, timeout: float = OPENAI_REQUEST_TIMEOUT) -> dict:
     """Send a request to OpenAI without automatic retries.
 
@@ -84,7 +91,10 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
                 proxies={},
             ) as response:
                 if not 200 <= response.status_code < 300:
-                    raise SafeWorkerError(f"OpenAI API returned HTTP {response.status_code}.")
+                    raise OpenAIRequestError(
+                        f"OpenAI API returned HTTP {response.status_code}.", "provider_http_error",
+                        response.status_code,
+                    )
                 media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
                 if media_type != "application/json":
                     raise SafeWorkerError("OpenAI returned an unexpected content type.")
@@ -101,16 +111,18 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
                 body = bytearray()
                 for chunk in response.iter_content(chunk_size=16_384):
                     if monotonic() >= deadline:
-                        raise SafeWorkerError("OpenAI request timed out.")
+                        raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout")
                     if len(body) + len(chunk) > OPENAI_MAX_RESPONSE_BYTES:
                         raise SafeWorkerError("OpenAI response is too large.")
                     body.extend(chunk)
                 if monotonic() >= deadline:
-                    raise SafeWorkerError("OpenAI request timed out.")
+                    raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout")
 
         data = json.loads(body)
+    except requests.Timeout:
+        raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout") from None
     except (requests.RequestException, OSError):
-        raise SafeWorkerError("OpenAI request failed.") from None
+        raise OpenAIRequestError("OpenAI request failed.", "provider_request_failed") from None
     except (ValueError, RecursionError):
         raise SafeWorkerError("OpenAI returned an invalid response or request.") from None
 

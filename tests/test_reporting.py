@@ -104,7 +104,8 @@ def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data,
         assert not row["additionalProperties"]
         assert row["properties"]["name"] == {"type": "null" if wording["findings"][key]["name"] is None else "string"}
     payload = json.loads(request["input"])
-    assert set(payload["reporting_data"]) == set(asdict(reporting_data))
+    assert set(payload["reporting_data"]) == set(asdict(reporting_data)) - {"document_urls"}
+    assert all(url not in request["input"] for _, url in reporting_data.document_urls)
     assert payload["predefined_public_names"] == {
         "R3": "Supply frequency", "reported_condition": "Reported equipment condition",
     }

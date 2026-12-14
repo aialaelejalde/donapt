@@ -7,7 +7,9 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from backend.integrations.openai import completed_output, create_response, read_output_json, strict_object
+from backend.integrations.openai import (
+    OpenAIRequestError, completed_output, create_response, read_output_json, strict_object,
+)
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
@@ -37,6 +39,8 @@ class WebReview:
     operations: list[dict] | None
     sources: dict[str, dict]
     error: str | None = None
+    error_code: str | None = None
+    provider_status: int | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,9 @@ class PdfReview:
     operations: list[dict] | None = None
     error: str | None = None
     pages: list[dict] | None = None
+    error_code: str | None = None
+    page_errors: tuple[tuple[int, str], ...] = ()
+    provider_status: int | None = None
 
 
 def interpret_web_review(primary_url: str | None, document_url: str) -> WebReview:
@@ -64,9 +71,14 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                 None,
                 sources,
                 primary.error,
+                primary.error or "no_readable_text",
             )
 
-        instructions = _WEB_PROMPT.read_text(encoding="utf-8")
+        try:
+            instructions = _WEB_PROMPT.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return WebReview("technical_unavailable", None, sources,
+                             "The legal instructions could not be loaded.", "prompt_unavailable")
         available_ids = collector.available_link_ids()
         context = [{
             "role": "user",
@@ -81,6 +93,7 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
             for turn in range(1, LEGAL_MAX_WEB_GENERATIONS + 1):
                 tools = [_READ_PAGES] if available_ids and turn < LEGAL_MAX_WEB_GENERATIONS else []
                 final_turn = turn == LEGAL_MAX_WEB_GENERATIONS
+                error_code = "generation_failed"
                 response = create_response({
                     "model": LEGAL_MODEL,
                     "reasoning": {"effort": LEGAL_REASONING_EFFORT},
@@ -92,15 +105,19 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                     "tools": tools,
                     "parallel_tool_calls": False,
                 })
+                error_code = "response_invalid"
                 output = completed_output(response)
                 calls = [item for item in output if item["type"] == "function_call"]
                 if not calls:
-                    operations = validate_assessment(read_output_json(output), _readable_texts(sources))
+                    assessment = read_output_json(output)
+                    error_code = "assessment_invalid"
+                    operations = validate_assessment(assessment, _readable_texts(sources))
                     return WebReview(decide_web_review(operations), operations, sources)
 
                 if not tools or len(calls) != 1:
                     raise ValueError("Unexpected call to the web navigation tool.")
                 call_id, link_ids = _read_link_request(calls[0])
+                error_code = "source_read_failed"
                 results = collector.read_pages(link_ids)
                 for result in results:
                     url = result.get("url")
@@ -127,10 +144,13 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                         "available_link_ids": available_ids,
                     }, ensure_ascii=False),
                 })
-        except (ValueError, RuntimeError) as error:
-            return WebReview(decide_web_review(None), None, sources, str(error))
+        except OpenAIRequestError as error:
+            return WebReview("technical_unavailable", None, sources, str(error), error.code, error.status)
+        except (ValueError, RuntimeError, OSError) as error:
+            return WebReview("technical_unavailable", None, sources, str(error), error_code)
 
-        return WebReview(decide_web_review(None), None, sources, "Web review did not finish.")
+        return WebReview("technical_unavailable", None, sources, "Web review did not finish.",
+                         "generation_unfinished")
 
 
 def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -> PdfReview:
@@ -142,33 +162,48 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
         return PdfReview(
             decide_pdf_review(web_decision, None, pdf_text_available=False),
             error=web_review.error,
+            error_code=web_review.error_code,
+            provider_status=web_review.provider_status,
         )
 
     try:
         extracted = extract_pdf_pages(pdf)
-    except (RuntimeError, ValueError):
+    except (RuntimeError, ValueError, OSError):
         return PdfReview(
             decide_pdf_review(web_decision, None, pdf_text_available=False),
             error="pdf_extraction_failed",
+            error_code="pdf_extraction_failed",
         )
 
-    if any(page["error"] is not None for page in extracted):
+    page_errors = tuple(
+        (page["page"], page["error"]) for page in extracted if page["error"] is not None
+    )
+    if page_errors:
+        technical_failure = any(code != "ocr_no_text" for _, code in page_errors)
         return PdfReview(
-            decide_pdf_review(
+            "technical_unavailable" if technical_failure else decide_pdf_review(
                 web_decision, None, pdf_text_available=any(page["text"] for page in extracted),
                 pdf_extraction_incomplete=True,
             ),
             error="pdf_extraction_incomplete",
+            error_code="pdf_extraction_incomplete",
+            page_errors=page_errors,
         )
     if not any(page["text"] for page in extracted):
         return PdfReview(
             decide_pdf_review(web_decision, None, pdf_text_available=False),
             error="no_readable_text",
+            error_code="no_readable_text",
         )
 
     selected_pages = select_legal_pages(extracted)
     web_sources, web_references = _project_web_evidence(web_review.sources)
-    instructions = _PDF_PROMPT.read_text(encoding="utf-8")
+    try:
+        instructions = _PDF_PROMPT.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return PdfReview("technical_unavailable", error="The legal instructions could not be loaded.",
+                         error_code="prompt_unavailable")
+    error_code = "generation_failed"
     try:
         response = create_response({
             "model": LEGAL_MODEL,
@@ -186,19 +221,26 @@ def interpret_pdf_review(web_review: WebReview, document_url: str, pdf: bytes) -
             "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
             "text": {"format": _PDF_FORMAT},
         })
+        error_code = "response_invalid"
         output = completed_output(response)
         if any(item["type"] == "function_call" for item in output):
             raise ValueError("The PDF review does not allow tool calls.")
+        assessment = read_output_json(output)
+        error_code = "assessment_invalid"
         operations = validate_assessment(
-            read_output_json(output),
+            assessment,
             _readable_texts(web_sources),
             pdf_url=document_url,
             pdf_pages={page["page"]: page["text"] for page in selected_pages},
         )
-    except (ValueError, RuntimeError) as error:
+    except OpenAIRequestError as error:
+        return PdfReview("technical_unavailable", error=str(error), error_code=error.code,
+                         provider_status=error.status)
+    except (ValueError, RuntimeError, OSError) as error:
         return PdfReview(
-            decide_pdf_review(web_decision, None, pdf_text_available=True),
+            "technical_unavailable",
             error=str(error),
+            error_code=error_code,
         )
     decision = decide_pdf_review(web_decision, operations, pdf_text_available=True)
     return PdfReview(decision, operations, pages=extracted if decision == "authorized" else None)

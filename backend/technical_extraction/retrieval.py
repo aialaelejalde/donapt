@@ -58,6 +58,7 @@ class PreparedRetrieval:
     evidence: dict[str, DocumentarySource]
     input_tokens: int | None
     diagnostics: tuple[str, ...] = ()
+    document_urls: tuple[tuple[str, str], ...] = ()
 
     def payload(self) -> list[dict]:
         """Build the document portion of the request used for token counting."""
@@ -82,7 +83,7 @@ def prepare_retrieval(
         raise ValueError("The token budget must be positive")
 
     diagnostics: list[str] = []
-    original = _original_documents(documents)
+    original, document_urls = _original_documents(documents)
     started = monotonic()
     try:
         full = _with_tables(original, documents, diagnostics)
@@ -90,7 +91,7 @@ def prepare_retrieval(
         _LOGGER.info("Technical table reconstruction took %.3f s", monotonic() - started)
     tokens = _count(full, count_tokens)
     if tokens <= max_tokens:
-        return _prepared(original, full, tokens, diagnostics)
+        return _prepared(original, full, tokens, diagnostics, document_urls)
 
     queries = tuple(query.for_model(model) for query in RETRIEVAL_QUERIES)
     lexical = _run_retriever(_bm25, original, tuple(query[0] for query in queries),
@@ -117,11 +118,14 @@ def prepare_retrieval(
     optional = tuple(key for key in ranked if key not in mandatory_set)
     chosen, tokens = _fit_pages(full, mandatory, optional, count_tokens, max_tokens, tokens,
                                 without_coverage=tuple(sorted(missing)))
-    return _prepared(original, chosen, tokens, diagnostics)
+    return _prepared(original, chosen, tokens, diagnostics, document_urls)
 
 
-def _original_documents(documents: Sequence[AuthorizedDocument]) -> tuple[_Document, ...]:
+def _original_documents(
+    documents: Sequence[AuthorizedDocument],
+) -> tuple[tuple[_Document, ...], tuple[tuple[str, str], ...]]:
     original = []
+    document_urls = []
     for index, document in enumerate(documents, 1):
         reviewed = document.legal_review
         if (
@@ -135,8 +139,11 @@ def _original_documents(documents: Sequence[AuthorizedDocument]) -> tuple[_Docum
         ))
         if [page.number for page in pages] != list(range(1, len(pages) + 1)):
             raise RetrievalError("Expected one text record per physical PDF page")
-        original.append(_Document(f"doc_{index}", pages))
-    return tuple(original)
+        identifier = f"doc_{index}"
+        original.append(_Document(identifier, pages))
+        if reviewed.document_url is not None:
+            document_urls.append((identifier, reviewed.document_url))
+    return tuple(original), tuple(document_urls)
 
 
 def _with_tables(
@@ -198,6 +205,7 @@ def _payload(documents: tuple[_Document, ...]) -> list[dict]:
 def _prepared(
     original: tuple[_Document, ...], selected: tuple[_Document, ...],
     tokens: int, diagnostics: list[str],
+    document_urls: tuple[tuple[str, str], ...],
 ) -> PreparedRetrieval:
     return PreparedRetrieval(
         selected,
@@ -208,7 +216,7 @@ def _prepared(
             )
             for doc, packed in zip(original, selected, strict=True)
         },
-        tokens, tuple(diagnostics),
+        tokens, tuple(diagnostics), document_urls,
     )
 
 

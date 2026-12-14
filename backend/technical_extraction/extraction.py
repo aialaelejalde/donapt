@@ -96,7 +96,7 @@ def extract_technical_requirements(
     finally:
         _LOGGER.info("Technical validation took %.3f s; diagnostics=%s",
                      monotonic() - started, len(result.diagnostics) if result is not None else None)
-    return replace(result, retrieval_diagnostics=prepared.diagnostics)
+    return replace(result, retrieval_diagnostics=prepared.diagnostics, document_urls=prepared.document_urls)
 
 
 def _instructions() -> str:

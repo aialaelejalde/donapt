@@ -55,6 +55,7 @@ class ValidatedExtraction:
     incomplete_options: frozenset[tuple[str, str]]
     diagnostics: tuple[ValidationDiagnostic, ...]
     retrieval_diagnostics: tuple[str, ...] = ()
+    document_urls: tuple[tuple[str, str], ...] = ()
 
 
 class UnusableExtractionError(ValueError):

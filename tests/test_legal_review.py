@@ -8,6 +8,7 @@ import pymupdf
 import pytest
 
 from backend.integrations import pdf_extraction
+from backend.integrations.openai import OpenAIRequestError
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.public_web import PageResponse
 from backend.legal_review import collector, interpreter
@@ -482,7 +483,8 @@ def test_web_interpreter_does_not_approve_an_invalid_response(website, monkeypat
     pages[PRIMARY] = "<p>Manual page with no links.</p>"
     monkeypatch.setattr(interpreter, "create_response", lambda _: response)
     review = interpreter.interpret_web_review(PRIMARY, DOCUMENT)
-    assert review.decision == "verification_incomplete"
+    assert review.decision == "technical_unavailable"
+    assert review.error_code in {"response_invalid", "assessment_invalid"}
     assert review.operations is None
     assert visits == [PRIMARY]
 
@@ -491,7 +493,7 @@ def test_web_interpreter_does_not_approve_an_invalid_response(website, monkeypat
     ("ALLOWED", 3, "authorized"),
     ("RESTRICTED", 3, "restricted"),
     ("UNCERTAIN", 3, "verification_incomplete"),
-    ("RESTRICTED", 1, "verification_incomplete"),
+    ("RESTRICTED", 1, "technical_unavailable"),
 ])
 def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
     legal_pdf, monkeypatch, status, page, expected
@@ -607,13 +609,14 @@ def test_internal_review_does_not_accept_preliminary_explanation_as_a_quote(monk
     result = interpreter.interpret_pdf_review(
         interpreter.WebReview("internal_review_required", preliminary, {PRIMARY: source}), DOCUMENT, legal_pdf,
     )
-    assert result.decision == "verification_incomplete"
+    assert result.decision == "technical_unavailable"
+    assert result.error_code == "assessment_invalid"
     assert result.error == "Evidence does not match the cited source."
 
 
 @pytest.mark.parametrize(("evidence_page", "decision"), [
     (8, "authorized"),
-    (7, "verification_incomplete"),
+    (7, "technical_unavailable"),
 ])
 def test_internal_review_validates_only_supplied_pages_and_retains_full_extraction(
     monkeypatch, evidence_page, decision,
@@ -655,9 +658,10 @@ def test_internal_review_validates_only_supplied_pages_and_retains_full_extracti
     ("internal_review_required", None, "technical_unavailable", "pdf_extraction_failed"),
     ("internal_review_required", [{"page": 1, "text": "", "origin": "native", "error": None}],
      "technical_unavailable", "no_readable_text"),
-    ("internal_review_required", [{"text": None, "error": "ocr_timeout"}],
-     "verification_incomplete", "pdf_extraction_incomplete"),
-    ("internal_review_required", [{"text": "Manual", "error": None}, {"text": None, "error": "ocr_no_text"}],
+    ("internal_review_required", [{"page": 1, "text": None, "error": "ocr_timeout"}],
+     "technical_unavailable", "pdf_extraction_incomplete"),
+    ("internal_review_required", [{"page": 1, "text": "Manual", "error": None},
+                                  {"page": 2, "text": None, "error": "ocr_no_text"}],
      "verification_incomplete", "pdf_extraction_incomplete"),
 ])
 def test_pdf_interpreter_stops_before_gpt_when_review_cannot_proceed(
@@ -682,3 +686,29 @@ def test_pdf_interpreter_stops_before_gpt_when_review_cannot_proceed(
     assert review.error == error
     assert review.operations is None
     assert review.pages is None
+    assert review.page_errors == tuple(
+        (page["page"], page["error"]) for page in pages or () if page["error"] is not None
+    )
+
+
+@pytest.mark.parametrize("stage", ["web", "pdf"])
+@pytest.mark.parametrize(("code", "status"), [("provider_http_error", 401), ("provider_timeout", None)])
+def test_legal_review_keeps_structured_provider_failure(website, legal_pdf, monkeypatch, stage, code, status):
+    pages, _ = website
+    pages[PRIMARY] = "<p>Manual page with no links.</p>"
+    monkeypatch.setattr(interpreter, "create_response",
+                        Mock(side_effect=OpenAIRequestError("Provider failure.", code, status)))
+    if stage == "web":
+        review = interpreter.interpret_web_review(PRIMARY, DOCUMENT)
+    else:
+        monkeypatch.setattr(interpreter, "extract_pdf_pages", Mock(return_value=[
+            {"page": 1, "text": "Manual", "origin": "native", "error": None},
+        ]))
+        review = interpreter.interpret_pdf_review(
+            interpreter.WebReview("internal_review_required", assessment_rows(), {}), DOCUMENT, legal_pdf,
+        )
+        assert review.pages is None
+    assert review.decision == "technical_unavailable"
+    assert review.operations is None
+    assert review.error_code == code
+    assert review.provider_status == status

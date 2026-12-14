@@ -2,6 +2,7 @@
 
 
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 import json
 import multiprocessing
@@ -16,10 +17,13 @@ import pymupdf
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from backend.compatibility import contextual_evaluation
+from backend.compatibility.assessment import assess
 from backend.document_identity.identity import DocumentIdentity
 from backend.document_search.collection import AuthorizedDocument, LegalReviewResult
 from backend.document_search.provenance import DocumentCandidate
 from backend.legal_review.interpreter import PdfReview, WebReview
+from backend.reporting import generator
 from backend.settings import TECHNICAL_EXTRACTION_MODEL
 from backend.technical_extraction import extraction
 from backend.technical_extraction import retrieval as r
@@ -31,6 +35,7 @@ from backend.technical_extraction.schema import (
 )
 from backend.technical_extraction.units import normalize_measurement, recognize_unit
 from backend.technical_extraction.validation import DocumentarySource, UnusableExtractionError, validate_extraction
+from test_compatibility import inputs
 
 
 def requirement(**changes):
@@ -617,7 +622,7 @@ def test_original_title_can_use_contiguous_phrases_from_longer_cover_quotes():
     assert documentary_result(original={1: cover}, sources=[record]).sources[0].title_type == "original"
 
 
-def _authorized(texts, *, table=False):
+def _authorized(texts, *, table=False, document_url=None):
     with pymupdf.open() as pdf:
         for index, _ in enumerate(texts):
             page = pdf.new_page()
@@ -636,7 +641,7 @@ def _authorized(texts, *, table=False):
     return AuthorizedDocument(
         DocumentCandidate("https://example.test/a.pdf", "https://example.test/", "exact"),
         LegalReviewResult("authorized", WebReview("internal_review_required", None, {}),
-                          pdf_review=PdfReview("authorized", pages=pages), pdf=data),
+                          pdf_review=PdfReview("authorized", pages=pages), pdf=data, document_url=document_url),
         DocumentIdentity("match", "Test fixture", []),
     )
 
@@ -983,6 +988,59 @@ def test_joint_extraction_counts_and_sends_same_complete_request(extraction_api,
     assert [citation.document_id for citation in voltage.evidence] == ["doc_1", "doc_2"]
     assert "counted input tokens=50000" in caplog.text
     assert "'input_tokens': 49999" in caplog.text and "'output_tokens': 400" in caplog.text
+
+
+def test_document_urls_follow_assigned_ids_without_entering_model_requests(extraction_api, monkeypatch):
+    first = "https://example.test/first.pdf"
+    second = "https://example.test/second.pdf?revision=2&lang=en"
+    extraction_api.generate.return_value = _extraction_response(
+        requirement(evidence=[citation("Input: 230 VAC.", document_id="doc_2")]),
+    )
+    documents = [
+        _authorized(["Unused guide"], document_url=first),
+        _authorized(["A-12 manual", "Input: 230 VAC."], document_url=second),
+    ]
+    result = extraction.extract_technical_requirements("Acme", "A-12", "specified", documents)
+
+    assert result.document_urls == (("doc_1", first), ("doc_2", second))
+    for request in (extraction_api.count.call_args.args[0], extraction_api.generate.call_args.args[2]):
+        assert first not in request["input"] and second not in request["input"]
+
+    assessment_input = replace(inputs([]), extraction=result, document_urls=result.document_urls)
+    monkeypatch.setattr(contextual_evaluation, "evaluate", Mock(return_value={
+        "evaluations": [{
+            "requirement_id": "R1", "status": "not_confirmed", "applicability": "applicable",
+            "reason": "The supply needs confirmation.", "evidence": ["doc:R1:0"], "compatible_option": None,
+        }],
+        "deterministic_revisions": [],
+    }))
+    reporting_data = assess(assessment_input).reporting_data
+    assert reporting_data.document_urls == (("doc_2", second),)
+    assert [source.document_id for source in reporting_data.sources] == ["doc_2"]
+
+    def write_report(request):
+        assert first not in request["input"] and second not in request["input"]
+        predefined_names = json.loads(request["input"])["predefined_public_names"]
+        rows = {
+            finding.requirement_id: {
+                "name": None if finding.requirement_id in predefined_names else "Supply voltage",
+                "equipment_requirements": "Example requirement.", "assessment": "Example finding.",
+            }
+            for finding in reporting_data.findings
+        }
+        wording = {
+            "equipment_description": None, "assessment_summary": "Example summary.",
+            "findings": rows, "recommended_actions": [],
+        }
+        return {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(wording)}]},
+        ]}
+
+    monkeypatch.setattr(generator.openai, "create_response", write_report)
+    report = generator.generate_report(reporting_data, date(2026, 12, 1))
+    assert [(source.title, source.url) for source in report.sources] == [
+        (reporting_data.sources[0].title, second),
+    ]
 
 
 def test_extraction_recounts_reduced_context_and_does_not_validate_unsent_pages(extraction_api, monkeypatch):

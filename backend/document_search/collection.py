@@ -25,6 +25,7 @@ class LegalReviewResult:
     download_error: str | None = None
     pdf_review: PdfReview | None = None
     pdf: bytes | None = None
+    document_url: str | None = None
 
 
 @dataclass(frozen=True)

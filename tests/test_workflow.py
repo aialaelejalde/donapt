@@ -1,6 +1,7 @@
 """Tests the complete assessment workflow and its lifecycle."""
 
 import json
+from datetime import datetime
 from unittest.mock import Mock, call
 
 import pymupdf
@@ -12,6 +13,7 @@ from backend.document_identity.identity import DocumentIdentity, DocumentVariant
 from backend.document_search import search as document_search
 from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate
+from backend.environmental_data.location import Location
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
 from backend.integrations.temporary_process import SafeWorkerError
 from backend.legal_review import interpreter
@@ -20,6 +22,7 @@ from backend.legal_review.validator import OPERATIONS
 from backend.technical_extraction import extraction
 from backend.technical_extraction.validation import UnusableExtractionError, ValidationDiagnostic, validate_extraction
 from backend.workflow import run
+from backend.workflow.inputs import prepare_assessment_input
 
 
 PRIMARY = "https://publisher.example/catalog"
@@ -28,6 +31,69 @@ DOWNLOAD_URL = "https://publisher.example/manual.pdf?edition=1"
 PDF = b"%PDF-1.7 synthetic bytes"
 PAGES = [{"page": 1, "text": "X100 Manual", "origin": "native", "error": None}]
 MATCH = DocumentIdentity("match", "Manual for the model.", [{"page": 1, "quote": "X100 Manual"}])
+STARTED_AT = datetime.fromisoformat("2026-12-01T00:15:00+01:00")
+
+
+
+@pytest.fixture
+def form():
+    return {
+        "manufacturer": " Acme ", "model": " A-12 ", "equipment_condition": "unknown",
+        "country": "es", "locality": " Bilbao ", "electricity_supply": "none",
+        "main_source": "grid", "voltage": "bad hidden value", "frequency": "50",
+        "backup_power": "yes", "indoor_temperature_control": "unknown",
+        "indoor_humidity_control": "no", "clean_water": "yes", "cleaning_disinfection": "yes",
+        "sterilization": "no", "technical_maintenance": "yes", "trained_staff": "unknown",
+        "equipment_notes": " Note\n", "facility_notes": "",
+    }
+
+
+def test_snapshot_keeps_original_form_and_distinct_dates(form):
+    original = form.copy()
+    result = prepare_assessment_input(form, started_at=STARTED_AT)
+    form["voltage"] = "230"
+
+    assert result.original_form == original
+    with pytest.raises(TypeError):
+        result.original_form["voltage"] = "changed"
+    assert result.manufacturer == "Acme" and result.model == "A-12"
+    assert result.local_date.isoformat() == "2026-12-01"
+    assert result.utc_date.isoformat() == "2026-11-30"
+    assert result.location is None
+    assert result.answers.country == "ES"
+    assert result.answers.equipment_notes == " Note\n"
+    assert not {"main_source", "voltage", "frequency", "backup_power"} & result.answers.visible().keys()
+    assert result.answers.voltage is None
+
+
+def test_visible_electrical_answers_and_selected_location(form):
+    location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
+                        latitude=43.26, longitude=-2.93)
+    form.update(electricity_supply="unknown", voltage=" 230.5 ", frequency="", backup_power="unknown")
+    result = prepare_assessment_input(form, started_at=STARTED_AT, location=location)
+    assert result.location is location
+    assert result.answers.voltage == 230.5
+    assert result.answers.frequency is None
+    assert result.answers.backup_power == "unknown"
+    with pytest.raises(ValueError, match="selected country"):
+        prepare_assessment_input(form | {"country": "FR"}, started_at=STARTED_AT, location=location)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("manufacturer", " "), ("model", ""), ("locality", " "), ("country", "XX"),
+    ("equipment_condition", ""), ("clean_water", ""), ("main_source", ""), ("backup_power", None),
+    ("voltage", "0"), ("voltage", True), ("voltage", "1_000"), ("frequency", "-50"), ("frequency", "NaN"),
+])
+def test_backend_rejects_invalid_visible_answers(form, field, value):
+    form.update(electricity_supply="reliable", voltage="230")
+    form[field] = value
+    with pytest.raises(ValueError):
+        prepare_assessment_input(form, started_at=STARTED_AT)
+
+
+def test_start_time_requires_explicit_offset(form):
+    with pytest.raises(ValueError, match="UTC offset"):
+        prepare_assessment_input(form, started_at=STARTED_AT.replace(tzinfo=None))
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +139,7 @@ def test_authorized_candidate_reuses_downloaded_bytes_and_page_records_in_order(
     assert phases.internal.call_args.args[2] is PDF
     assert result.decision == "authorized"
     assert result.pdf is PDF
+    assert result.document_url == DOWNLOAD_URL
     assert result.pdf_review is phases.internal.return_value
     assert result.pdf_review.pages is pages
 

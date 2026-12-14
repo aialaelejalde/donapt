@@ -67,12 +67,14 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
         instructions = _PROMPT.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         raise ReportGenerationError("The report instructions could not be loaded.") from None
+    reporting_input = asdict(data)
+    reporting_input.pop("document_urls")
     payload = {
         "model": REPORTING_MODEL,
         "reasoning": {"effort": REPORTING_REASONING_EFFORT},
         "instructions": instructions,
         "input": json.dumps(
-            {"reporting_data": asdict(data), "predefined_public_names": names},
+            {"reporting_data": reporting_input, "predefined_public_names": names},
             default=_serialize_evidence, ensure_ascii=False, allow_nan=False,
         ),
         "text": {"format": {
