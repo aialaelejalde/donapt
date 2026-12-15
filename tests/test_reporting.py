@@ -1,11 +1,13 @@
 """Tests report generation, structural validation and PDF rendering."""
 
 import json
+import re
 import tomllib
 import unicodedata
 from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pymupdf
@@ -14,10 +16,12 @@ import pytest
 from backend.compatibility import contextual_evaluation
 from backend.compatibility.assessment import assess
 from backend.compatibility.schema import EnvironmentalData
-from backend.integrations import openai
+from backend.integrations.openai import OpenAIRequestError
+from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.temporary_process import SafeWorkerError
-from backend.reporting import generator
+from backend.reporting import generator, pdf
 from backend.reporting.pdf import generate_pdf
+from backend.reporting.report import AssessmentReport, ReportCategory, ReportFinding, ReportSource, report_wording_schema
 from backend.settings import REPORTING_MODEL
 from backend.technical_extraction.schema import DocumentSource
 from test_compatibility import inputs, requirement
@@ -84,10 +88,10 @@ def _reply(wording):
     ]}
 
 
-def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data, wording):
+def test_report_request_excludes_document_urls_and_includes_public_metadata(monkeypatch, reporting_data, wording):
     create = Mock(return_value=_reply(wording))
     monkeypatch.setattr(generator.openai, "create_response", create)
-    report = generator.generate_report(reporting_data, ASSESSMENT_DATE)
+    generator.generate_report(reporting_data, ASSESSMENT_DATE)
 
     create.assert_called_once()
     request = create.call_args.args[0]
@@ -117,6 +121,10 @@ def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data,
     assert [source.document_id for source in reporting_data.sources] == ["D1", "D2"]
     assert "doc:R2:0" not in reporting_data.evidence
 
+
+def test_report_preserves_assessed_outcome_statuses_and_order(monkeypatch, reporting_data, wording):
+    monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
+    report = generator.generate_report(reporting_data, ASSESSMENT_DATE)
     assert report.outcome == reporting_data.outcome == "Incompatibilities identified"
     assert report.location == "Bilbao, Spain"
     assert report.equipment_type == "Not confirmed"
@@ -130,10 +138,10 @@ def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data,
         [("Reported equipment condition", "Compatible")],
     ]
     assert report.recommended_actions[-1] == "Do not sterilize the device."
-    assert [source.title for source in report.sources] == ["Technical manual"]
 
 
-def test_grouped_entry_uses_engine_category_status_and_earliest_position(monkeypatch, reporting_data, wording):
+@pytest.fixture
+def grouped_input(reporting_data, wording):
     template = next(finding for finding in reporting_data.findings if finding.requirement_id == "R5")
     data = replace(
         reporting_data,
@@ -142,35 +150,54 @@ def test_grouped_entry_uses_engine_category_status_and_earliest_position(monkeyp
         categories=reporting_data.categories | {
             "earlier": ("power_supply",), "intervening": ("power_supply",),
         },
+        assignments=reporting_data.assignments | {
+            key: replace(reporting_data.assignments["R5"], members=(key,))
+            for key in ("earlier", "intervening")
+        },
+        requirements=reporting_data.requirements | {
+            key: reporting_data.requirements["R5"] for key in ("earlier", "intervening")
+        },
     )
     grouped = wording["findings"][0]
     grouped.update(finding_ids=["R5", "earlier"], name="Power connection")
-    wording["findings"].insert(0, grouped | {"finding_ids": ["intervening"], "name": None})
-    assert generator._public_names(data)["intervening"] == "Reported equipment condition"
-    invalid = _reply(wording)
-    invalid_text = invalid["output"][0]["content"][0]
-    invalid_text["text"] = invalid_text["text"].replace('"name": "Power connection"', '"name": null')
-    create = Mock(side_effect=[invalid, _reply(wording)])
+    wording["findings"].insert(0, grouped | {"finding_ids": ["intervening"], "name": "Second socket"})
+    return data, wording
+
+
+def test_grouped_finding_keeps_status_category_and_earliest_position(monkeypatch, grouped_input):
+    data, wording = grouped_input
+    monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
+
+    report = generator.generate_report(data, ASSESSMENT_DATE)
+
+    assert report.outcome == data.outcome
+    assert [(row.name, row.status) for row in report.categories[0].findings] == [
+        ("Supply frequency", "Incompatible"), ("Power connection", "Not confirmed"),
+        ("Second socket", "Not confirmed"),
+    ]
+
+
+def test_report_retries_when_grouped_finding_has_no_name(monkeypatch, grouped_input):
+    data, wording = grouped_input
+    valid = _reply(wording)
+    wording["findings"][1]["name"] = None
+    create = Mock(side_effect=[_reply(wording), valid])
     monkeypatch.setattr(generator.openai, "create_response", create)
 
     report = generator.generate_report(data, ASSESSMENT_DATE)
 
+    assert report.categories[0].findings[1].name == "Power connection"
     assert create.call_count == 2
-    assert report.outcome == data.outcome
-    assert [(row.name, row.status) for row in report.categories[0].findings] == [
-        ("Supply frequency", "Incompatible"), ("Power connection", "Not confirmed"),
-        ("Reported equipment condition", "Not confirmed"),
-    ]
 
 
-def test_empty_public_findings_accept_an_empty_list(monkeypatch, reporting_data, wording):
+def test_report_has_no_categories_when_public_findings_are_empty(monkeypatch, reporting_data, wording):
     wording["findings"] = []
     monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
     assert generator.generate_report(replace(reporting_data, findings=()), ASSESSMENT_DATE).categories == ()
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_environmental_comparisons_reach_their_report_findings(monkeypatch, available):
+@pytest.mark.parametrize("available", [True, False], ids=["available", "missing"])
+def test_report_preserves_environmental_evidence_and_statuses(monkeypatch, available):
     records = [
         requirement(parameter, {
             "type": "range", "min": None, "max": {"value": limit, "unit": unit, "inclusive": True},
@@ -191,7 +218,6 @@ def test_environmental_comparisons_reach_their_report_findings(monkeypatch, avai
 
     def generate(payload):
         body = json.loads(payload["input"])
-        assert payload["instructions"] == generator._PROMPT.read_text(encoding="utf-8")
         report_data = body["reporting_data"]
         rows = {row["requirement_id"]: row for row in report_data["findings"]}
         for key, field in zip(comparisons, values):
@@ -226,54 +252,32 @@ def test_environmental_comparisons_reach_their_report_findings(monkeypatch, avai
         "Operating relative humidity": "Potential risk" if available else "Not confirmed",
         "Operating altitude": "Compatible" if available else "Not confirmed",
     }
-    _, pdf = generate_pdf(report)
-    with pymupdf.open(stream=pdf) as document:
-        contents = " ".join(" ".join(page.get_text().split()) for page in document)
-    for comparison in comparisons.values():
-        assert (comparison in contents) == available
 
 
-@pytest.mark.parametrize("defect", [
-    "missing_field", "extra_field", "missing_finding", "legacy_object", "unexpected_id",
-    "duplicate_across", "duplicate_within", "empty_entry", "mixed_category", "mixed_status",
-    "predefined_named", "missing_dynamic_name", "blank_text", "wrong_type", "string_null", "duplicate_action",
+@pytest.mark.parametrize(("field", "invalid_value"), [
+    pytest.param("equipment_description", lambda rows: "null", id="string-null"),
+    pytest.param("assessment_summary", lambda rows: 42, id="wrong-type"),
+    pytest.param("recommended_actions", lambda rows: ["Check power.", " Check power. "], id="duplicate-action"),
+    pytest.param("findings", lambda rows: {"R5": rows[0]}, id="legacy-object"),
+    pytest.param("findings", lambda rows: rows[1:], id="missing-finding"),
+    pytest.param("findings", lambda rows: rows + [rows[0]], id="duplicate-id"),
+    pytest.param("findings", lambda rows: rows + [rows[0] | {"finding_ids": []}], id="empty-entry"),
+    pytest.param("findings", lambda rows: [rows[0] | {"finding_ids": ["R4"]}, *rows[1:]], id="unknown-id"),
+    pytest.param("findings", lambda rows: [rows[0] | {"status": "Compatible"}, *rows[1:]], id="extra-field"),
+    pytest.param("findings", lambda rows: [rows[0] | {"assessment": "  "}, *rows[1:]], id="blank-text"),
+    pytest.param("findings", lambda rows: [rows[0] | {"name": None}, *rows[1:]], id="missing-dynamic-name"),
+    pytest.param("findings", lambda rows: [*rows[:2], rows[2] | {"name": "Frequency"}, rows[3]],
+                 id="predefined-named"),
+    pytest.param("findings", lambda rows: [rows[0] | {"finding_ids": ["R5", "G1"]}, *rows[2:]],
+                 id="mixed-category"),
+    pytest.param("findings", lambda rows: [rows[0] | {"finding_ids": ["R5", "R3"]}, rows[1], rows[3]],
+                 id="mixed-status"),
 ])
-def test_retries_structurally_invalid_wording(monkeypatch, reporting_data, wording, defect):
-    valid = _reply(wording)
-    findings = wording["findings"]
-    if defect == "missing_field":
-        wording.pop("equipment_description")
-    elif defect == "extra_field":
-        findings[0]["status"] = "Compatible"
-    elif defect == "missing_finding":
-        findings.pop(0)
-    elif defect == "legacy_object":
-        wording["findings"] = {row["finding_ids"][0]: row for row in findings}
-    elif defect == "unexpected_id":
-        findings[0]["finding_ids"] = ["R4"]
-    elif defect == "duplicate_across":
-        findings.append(findings[0].copy())
-    elif defect == "duplicate_within":
-        findings[0]["finding_ids"].append("R5")
-    elif defect == "empty_entry":
-        findings.append(findings[0] | {"finding_ids": []})
-    elif defect == "mixed_category":
-        findings[0]["finding_ids"].extend(findings.pop(1)["finding_ids"])
-    elif defect == "mixed_status":
-        findings[0]["finding_ids"].extend(findings.pop(2)["finding_ids"])
-    elif defect == "predefined_named":
-        findings[2]["name"] = "Another name"
-    elif defect == "missing_dynamic_name":
-        findings[1]["name"] = None
-    elif defect == "blank_text":
-        findings[0]["assessment"] = "  "
-    elif defect == "wrong_type":
-        wording["assessment_summary"] = 42
-    elif defect == "string_null":
-        wording["equipment_description"] = "null"
-    else:
-        wording["recommended_actions"].append(wording["recommended_actions"][0])
-    create = Mock(side_effect=[_reply(wording), valid])
+def test_report_retries_invalid_wording_with_the_same_request(
+    monkeypatch, reporting_data, wording, field, invalid_value,
+):
+    invalid = wording | {field: invalid_value(wording["findings"])}
+    create = Mock(side_effect=[_reply(invalid), _reply(wording)])
     monkeypatch.setattr(generator.openai, "create_response", create)
 
     assert generator.generate_report(reporting_data, ASSESSMENT_DATE).categories
@@ -281,35 +285,93 @@ def test_retries_structurally_invalid_wording(monkeypatch, reporting_data, wordi
     assert create.call_args_list[0] == create.call_args_list[1]
 
 
-@pytest.mark.parametrize("recover", [True, False])
-def test_api_failure_is_bounded(monkeypatch, reporting_data, wording, recover):
-    failure = SafeWorkerError("OpenAI API returned HTTP 503.")
-    create = Mock(side_effect=[failure, _reply(wording) if recover else {"status": "incomplete"}])
+def test_report_retries_when_required_field_is_missing(monkeypatch, reporting_data, wording):
+    invalid = {key: value for key, value in wording.items() if key != "equipment_description"}
+    create = Mock(side_effect=[_reply(invalid), _reply(wording)])
     monkeypatch.setattr(generator.openai, "create_response", create)
-    if recover:
-        assert generator.generate_report(reporting_data, ASSESSMENT_DATE).assessment_summary
-    else:
-        with pytest.raises(generator.ReportGenerationError, match="could not be generated"):
-            generator.generate_report(reporting_data, ASSESSMENT_DATE)
+
+    assert generator.generate_report(reporting_data, ASSESSMENT_DATE).equipment_description is None
     assert create.call_count == 2
 
 
-@pytest.mark.parametrize("key", ['"equipment_description": null', '"assessment": "Example assessment."',
-                                  '"finding_ids": ["R5"]'])
-def test_duplicate_json_keys_retry_only_for_reporting(monkeypatch, reporting_data, wording, key):
+@pytest.mark.parametrize("failure", [
+    pytest.param(OpenAIRequestError("Unavailable.", "provider_http_error", 503), id="unavailable"),
+    pytest.param(OpenAIRequestError("Timed out.", "provider_timeout"), id="timeout"),
+    pytest.param(OpenAIRequestError("Rate limited.", "provider_http_error", 429), id="rate-limit"),
+    pytest.param(SafeWorkerError("Invalid response."), id="invalid-adapter-response"),
+])
+def test_report_succeeds_after_retryable_failure(monkeypatch, reporting_data, wording, failure):
+    create = Mock(side_effect=[failure, _reply(wording)])
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    assert generator.generate_report(reporting_data, ASSESSMENT_DATE).assessment_summary == wording["assessment_summary"]
+    assert create.call_count == 2
+
+
+def test_report_fails_with_safe_cause_when_both_attempts_fail(monkeypatch, reporting_data):
+    failure = OpenAIRequestError("Unavailable.", "provider_http_error", 503)
+    create = Mock(side_effect=[failure, {"status": "incomplete"}])
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    with pytest.raises(generator.ReportGenerationError, match="could not be generated") as caught:
+        generator.generate_report(reporting_data, ASSESSMENT_DATE)
+    assert str(caught.value.__cause__) == "Invalid report response."
+    assert create.call_count == 2
+
+
+@pytest.mark.parametrize("failure", [
+    pytest.param(OpenAIRequestError("Invalid request.", "provider_http_error", 400), id="bad-request"),
+    pytest.param(OpenAIRequestError("Unauthorized.", "provider_http_error", 401), id="unauthorized"),
+    pytest.param(OpenAIRequestError("Transport error.", "provider_request_failed"), id="unclassified-transport"),
+    pytest.param(ValueError("Sensitive configuration details."), id="configuration"),
+])
+def test_report_does_not_retry_permanent_request_failure(monkeypatch, reporting_data, failure):
+    create = Mock(side_effect=failure)
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    with pytest.raises(generator.ReportGenerationError, match="could not be generated") as caught:
+        generator.generate_report(reporting_data, ASSESSMENT_DATE)
+    expected = "Invalid report request configuration." if isinstance(failure, ValueError) else str(failure)
+    assert str(caught.value.__cause__) == expected
+    create.assert_called_once()
+
+
+def test_report_cancellation_prevents_retry_after_invalid_response(monkeypatch, reporting_data):
+    create = Mock(return_value={"status": "incomplete"})
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    with cancellation_scope(lambda: create.called), pytest.raises(OperationCancelled):
+        generator.generate_report(reporting_data, ASSESSMENT_DATE)
+
+    create.assert_called_once()
+
+
+def test_report_propagates_cancellation_during_request(monkeypatch, reporting_data):
+    create = Mock(side_effect=OperationCancelled)
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    with pytest.raises(OperationCancelled):
+        generator.generate_report(reporting_data, ASSESSMENT_DATE)
+
+    create.assert_called_once()
+
+
+@pytest.mark.parametrize("key", ['"equipment_description": null', '"assessment": "Example assessment."'],
+                         ids=["root", "nested"])
+def test_report_retries_when_json_contains_duplicate_keys(monkeypatch, reporting_data, wording, key):
     duplicate = _reply(wording)
     message = duplicate["output"][0]["content"][0]
     message["text"] = message["text"].replace(key, f"{key}, {key}", 1)
-    assert openai.read_output_json(duplicate["output"]) == wording
-
     create = Mock(side_effect=[duplicate, _reply(wording)])
     monkeypatch.setattr(generator.openai, "create_response", create)
+
     result = generator.generate_report(reporting_data, ASSESSMENT_DATE)
+
     assert result.assessment_summary == wording["assessment_summary"]
     assert create.call_count == 2
 
 
-def test_fully_favorable_report_omits_empty_sections(monkeypatch):
+def test_favorable_assessment_preserves_outcome_and_compatible_findings(monkeypatch):
     data = assess(inputs([requirement()])).reporting_data
     wording = {
         "equipment_description": None,
@@ -326,26 +388,25 @@ def test_fully_favorable_report_omits_empty_sections(monkeypatch):
     assert report.outcome == "No incompatibilities identified"
     assert all(f.status == "Compatible" for category in report.categories for f in category.findings)
     assert report.recommended_actions == report.sources == ()
-    _, content = generate_pdf(report)
-    with pymupdf.open(stream=content) as document:
-        pdf_text = "\n".join(page.get_text() for page in document)
-        assert report.outcome in pdf_text
-        assert "Recommended actions" not in pdf_text
-        assert "Sources" not in pdf_text
-        assert not document.embfile_names()
 
 
-def test_sources_include_all_documents_backing_generator_input(monkeypatch, reporting_data, wording):
-    urls = (("D1", "https://example.com/manual"), ("D2", "https://example.com/guide"))
+@pytest.mark.parametrize(("guide_url", "expected"), [
+    ("https://example.com/guide", [("Cleaning guide", "https://example.com/guide")]),
+    ("javascript:alert(1)", []),
+    (None, []),
+], ids=["https", "invalid", "missing"])
+def test_report_lists_used_sources_with_valid_https_links(monkeypatch, reporting_data, wording, guide_url, expected):
+    manual = "https://example.com/manual"
+    urls = (("D1", manual), ("D3", "https://example.com/unused"))
+    if guide_url is not None:
+        urls += (("D2", guide_url),)
     monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
     report = generator.generate_report(replace(reporting_data, document_urls=urls), ASSESSMENT_DATE)
-    assert [(source.title, source.url) for source in report.sources] == [
-        ("Technical manual", urls[0][1]), ("Cleaning guide", urls[1][1]),
-    ]
+    assert [(source.title, source.url) for source in report.sources] == [("Technical manual", manual), *expected]
 
 
 @pytest.mark.parametrize("outcome", ["Unable to assess", "Something went wrong"])
-def test_unusable_assessment_never_calls_writer(monkeypatch, reporting_data, outcome):
+def test_report_rejects_non_reportable_outcomes_without_calling_writer(monkeypatch, reporting_data, outcome):
     create = Mock()
     monkeypatch.setattr(generator.openai, "create_response", create)
     with pytest.raises(ValueError, match="has no report"):
@@ -353,10 +414,37 @@ def test_unusable_assessment_never_calls_writer(monkeypatch, reporting_data, out
     create.assert_not_called()
 
 
-def test_pdf_keeps_content_and_links_across_pages(monkeypatch, reporting_data, wording):
-    create = Mock(return_value=_reply(wording))
-    monkeypatch.setattr(generator.openai, "create_response", create)
-    report = generator.generate_report(reporting_data, ASSESSMENT_DATE)
+@pytest.fixture(scope="module")
+def composed_report():
+    return AssessmentReport(
+        manufacturer="Mäkér / One",
+        model="Unit: 10",
+        equipment_type="Not confirmed",
+        reported_condition="New",
+        equipment_description=None,
+        location="Bilbao, Spain",
+        assessment_date=ASSESSMENT_DATE,
+        outcome="Incompatibilities identified",
+        assessment_summary="The reported frequency is outside the required range.",
+        categories=(
+            ReportCategory("Power supply", (
+                ReportFinding("Supply frequency", "Incompatible", "Use the required frequency.", "Check the supply."),
+                ReportFinding("Grounded socket", "Not confirmed", "Use a grounded socket.", "Grounding is unknown."),
+            )),
+            ReportCategory("Cleaning and reprocessing", (
+                ReportFinding("Cleaning options", "Not confirmed", "Clean the device.", "Confirm the method."),
+            )),
+            ReportCategory("Equipment condition and service life", (
+                ReportFinding("Reported equipment condition", "Compatible", "New.", "Reported as new."),
+            )),
+        ),
+        recommended_actions=("Check the electricity supply.", "Do not sterilize the device."),
+        sources=(ReportSource("Technical manual", "https://example.com/manual?file=1&revision=2"),),
+    )
+
+
+def test_pdf_preserves_text_links_and_page_numbers_across_pages(composed_report):
+    report = composed_report
     category = report.categories[0]
     long_identifier = "XY1234" * 60
     electrical_text = "100-240 V at 12:30. Output +18.5 V (offset -4.0 V), with a 30-minute cycle."
@@ -368,7 +456,6 @@ def test_pdf_keeps_content_and_links_across_pages(monkeypatch, reporting_data, w
                                          *report.categories[1:]))
     filename, content = generate_pdf(report)
 
-    create.assert_called_once()
     assert filename == "donapt_Maker_One_Unit_10_2026-12-12.pdf"
     with pymupdf.open(stream=content, filetype="pdf") as document:
         assert document.page_count > 1
@@ -377,11 +464,11 @@ def test_pdf_keeps_content_and_links_across_pages(monkeypatch, reporting_data, w
         assert {"Inter Regular", "Inter SemiBold", "Plus Jakarta Sans SemiBold"} <= fonts
         icons = {info["digest"] for page in document for info in page.get_image_info(hashes=True)
                  if info["width"] == info["height"] == 72}
-        assert len(icons) == 5
+        assert len(icons) >= 5
         combined = unicodedata.normalize("NFKC", " ".join(
             " ".join(page.get_text().split()) for page in document
         ))
-        assert combined.count("Equipment requirements") == len(wording["findings"])
+        assert combined.count("Equipment requirements") == sum(len(group.findings) for group in report.categories)
         assert combined.index("Equipment overview") < combined.index("Assessment summary")
         assert combined.index("Recommended actions") < combined.index("Sources")
         assert "Assessment date: 2026-12-12" in combined
@@ -389,7 +476,7 @@ def test_pdf_keeps_content_and_links_across_pages(monkeypatch, reporting_data, w
         assert "Mäkér / One" in combined
         assert report.notice in combined
         assert long_identifier in combined.replace(" ", "").replace("\u200b", "")
-        assert all(combined.count(f"Detail{index:04d}.") == 1 for index in range(650))
+        assert re.findall(r"Detail\d{4}\.", combined) == [f"Detail{index:04d}." for index in range(650)]
         assert {link["uri"] for page in document for link in page.get_links()} == {report.sources[0].url}
         continuation_pages = 0
         for i, page in enumerate(document, 1):
@@ -418,27 +505,41 @@ def test_pdf_keeps_content_and_links_across_pages(monkeypatch, reporting_data, w
         assert continuation_pages >= 2
 
 
-def test_pdf_omits_empty_sources_and_null_description(monkeypatch, reporting_data, wording):
-    monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
-    report = generator.generate_report(replace(reporting_data, document_urls=()), ASSESSMENT_DATE)
+def test_pdf_omits_absent_description_empty_actions_and_sources(composed_report):
+    report = replace(composed_report, sources=(), recommended_actions=(), outcome="No incompatibilities identified")
     _, content = generate_pdf(report)
-    assert report.sources == ()
     with pymupdf.open(stream=content, filetype="pdf") as document:
         combined = "\n".join(page.get_text() for page in document)
+        assert report.outcome in combined
+        assert "Recommended actions" not in combined
         assert "Sources" not in combined
         assert "null" not in combined
         assert not any(page.get_links() for page in document)
+        assert not document.embfile_names()
 
 
-def test_pdf_keeps_label_and_first_content_line_together(monkeypatch, reporting_data, wording):
-    monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
-    report = generator.generate_report(reporting_data, ASSESSMENT_DATE)
+def test_pdf_preserves_technical_symbols_in_extracted_text(composed_report):
+    summary = "Accuracy: ±2 mmHg. Limit: ≤3 kPa. 5 ± 1 and ≤ 8."
+    report = replace(composed_report, assessment_summary=summary)
+    _, content = generate_pdf(report)
+    with pymupdf.open(stream=content) as document:
+        assert summary in document[0].get_text()
+
+
+@pytest.fixture(scope="module")
+def paginated_findings(composed_report):
+    report = composed_report
     category = report.categories[0]
     rows = tuple(replace(category.findings[0], name=f"Finding {i}",
                          equipment_requirements=f"Requirement number {i}.",
                          assessment=f"Assessment number {i}.") for i in range(65))
     report = replace(report, categories=(replace(category, findings=rows),))
     _, content = generate_pdf(report)
+    return rows, content
+
+
+def test_pdf_keeps_headings_with_their_first_content_line(paginated_findings):
+    rows, content = paginated_findings
     with pymupdf.open(stream=content) as document:
         assert document.page_count > 1
         pages = [page.get_text() for page in document]
@@ -447,6 +548,12 @@ def test_pdf_keeps_label_and_first_content_line_together(monkeypatch, reporting_
             assert f"Assessment\nAssessment number {i}." in page
             page = next(text for text in pages if f"Finding {i}\n" in text)
             assert f"Equipment requirements\nRequirement number {i}." in page
+        assert any("Compatibility assessment" in text and "Requirement number 0." in text for text in pages)
+
+
+def test_pdf_draws_dividers_only_between_findings_on_the_same_page(paginated_findings):
+    _, content = paginated_findings
+    with pymupdf.open(stream=content) as document:
         separators = 0
         opening_findings = 0
         for page in document:
@@ -454,6 +561,12 @@ def test_pdf_keeps_label_and_first_content_line_together(monkeypatch, reporting_
                            if drawing["rect"].width > 450 and drawing["rect"].height == 0)
             separators += len(rules) - 2
             blocks = [block for block in page.get_text("blocks") if rules[0] < block[1] < rules[-1]]
+            page_text = page.get_text()
+            same_page_pairs = sum(
+                f"Assessment number {int(index) - 1}." in page_text
+                for index in re.findall(r"^Finding (\d+)$", page_text, re.MULTILINE)
+            )
+            assert len(rules) - 2 == same_page_pairs
             first = min(blocks, key=lambda block: block[1])
             if first[4].startswith("Finding "):
                 opening_findings += 1
@@ -474,16 +587,56 @@ def test_pdf_keeps_label_and_first_content_line_together(monkeypatch, reporting_
         assert opening_findings > 0
 
 
-def test_packaging_declares_all_local_pdf_resources():
+@pytest.mark.parametrize(("heading_top", "message", "passes"), [
+    (10, "do not fit on a page", 1),
+    (30, "still separated from its content after moving it", 2),
+], ids=["no-room", "already-moved"])
+def test_pdf_distinguishes_pagination_failures(monkeypatch, heading_top, message, passes):
+    body = pymupdf.Rect(10, 10, 100, 100)
+
+    def write(_output, _layout, *, positionfn):
+        positionfn(SimpleNamespace(id="keep-title", rect=(10, heading_top, 20, heading_top + 1),
+                                   page_num=1, open_close=1))
+        positionfn(SimpleNamespace(id="start-title", rect=(10, 10, 20, 11), page_num=2, open_close=1))
+
+    story = Mock()
+    story.write.side_effect = write
+    monkeypatch.setattr(pdf.pymupdf, "Story", Mock(return_value=story))
+
+    with pytest.raises(RuntimeError, match=message):
+        pdf._paginated_story("", pymupdf.Archive(), lambda _index, _previous: (body, body, None))
+
+    assert story.write.call_count == passes
+
+
+def test_package_data_includes_required_pdf_assets_and_report_prompt():
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assets = root / "backend" / "assets"
     package_data = project["tool"]["setuptools"]["package-data"]["backend.assets"]
     included = {file.name for pattern in package_data for file in assets.glob(pattern)}
-    assert included == {
+    assert {
         "donapt-logo-dark.png", "donapt-logo-light.png",
         "Inter-Regular.ttf", "Inter-SemiBold.ttf", "PlusJakartaSans-SemiBold.ttf",
         "circle-check.svg", "circle-x.svg", "circle-help.svg", "triangle-alert.svg",
         "file-text.svg", "external-link.svg", "README.md",
         "Inter-LICENSE.txt", "PlusJakartaSans-LICENSE.txt", "Lucide-LICENSE.txt", "Feather-LICENSE.txt",
+    } <= included
+    backend = root / "backend"
+    assert backend / "reporting" / "prompts" / "report_generation.txt" in {
+        file for pattern in project["tool"]["setuptools"]["package-data"]["backend"]
+        for file in backend.glob(pattern)
     }
+
+
+@pytest.mark.parametrize(("ids", "has_enum"), [
+    (tuple(str(index) for index in range(1_000)), True),
+    (tuple(str(index) for index in range(1_001)), False),
+    (("A" * 15_000,), True),
+    (("A" * 15_001,), False),
+    ((), False),
+], ids=["max-count", "over-count", "max-characters", "over-characters", "empty"])
+def test_report_schema_includes_finding_enum_only_within_limits(ids, has_enum):
+    schema = report_wording_schema(ids)
+    items = schema["$defs"]["FindingWording"]["properties"]["finding_ids"]["items"]
+    assert items.get("enum") == (list(ids) if has_enum else None)

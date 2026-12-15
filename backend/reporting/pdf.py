@@ -86,18 +86,18 @@ def generate_pdf(report: AssessmentReport) -> tuple[str, bytes]:
     assets = _asset_archive()
 
     def page_layout(index, previous):
-        """Reserve room for the first-page logo and the footer on every page."""
+        """Leave room for the header and footer on every page."""
         if index and pymupdf.Rect(previous).is_empty:
             raise RuntimeError("The PDF layout could not advance to the next page.")
         return page_size, body, None
 
-    story, layout, positions, ends = _paginated_story(_html(report), assets, page_layout)
+    story, layout, block_starts, finding_ends = _paginated_story(_html(report), assets, page_layout)
     with story.write_with_links(layout) as document:
-        for key, (index, top) in positions.items():
+        for key, (index, top) in block_starts.items():
             if not key.startswith("head-finding-"):
                 continue
             category, finding = key.removeprefix("head-finding-").split("-")
-            previous = ends.get(f"end-finding-{category}-{int(finding) - 1}")
+            previous = finding_ends.get(f"end-finding-{category}-{int(finding) - 1}")
             if previous is not None and previous[0] == index:
                 y = (previous[1] + top) / 2
                 document[index].draw_line((margin, y), (right, y), color=(0.83, 0.84, 0.82), width=0.5)
@@ -129,47 +129,76 @@ def generate_pdf(report: AssessmentReport) -> tuple[str, bytes]:
             ):
                 page.insert_textbox(box, label, fontname="InterFurniture", fontsize=size, align=alignment,
                                     color=(0.28, 0.35, 0.34))
+        _restore_symbol_extraction(document)
         content = document.tobytes(garbage=3, deflate=True)
 
     name = f"donapt_{_filename_part(report.manufacturer)}_{_filename_part(report.model)}"
     return f"{name}_{report.assessment_date.isoformat()}.pdf", content
 
 
+def _restore_symbol_extraction(document: pymupdf.Document) -> None:
+    """Map two alternate Inter glyphs to their original text without redrawing them."""
+    maps = set()
+    for page in document:
+        for font_xref, _, _, name, *_ in page.get_fonts():
+            if name not in ("Inter Regular", "Inter SemiBold"):
+                continue
+            kind, reference = document.xref_get_key(font_xref, "ToUnicode")
+            if kind == "xref":
+                maps.add(int(reference.split()[0]))
+
+    for map_xref in maps:
+        original = document.xref_stream(map_xref)
+        # Inter 4.1 uses E099 for the alternate ≤ and E0A1 for the alternate ±.
+        # Keep the other glyphs in each range unchanged.
+        corrected = original.replace(
+            b"<05f9> <05ff> <e097>",
+            b"<05f9> <05ff> [<e097> <e098> <2264> <e09a> <e09b> <e09c> <e09d>]",
+        ).replace(
+            b"<0600> <0605> <e09e>",
+            b"<0600> <0605> [<e09e> <e09f> <e0a0> <00b1> <e0a2> <e0a3>]",
+        )
+        if corrected != original:
+            document.update_stream(map_xref, corrected)
+
+
 def _paginated_story(html: str, assets: pymupdf.Archive, page_layout):
     """Ensure that headings remain on the same page as the beginning of their content."""
-    cutoffs = {}
-    moved = set()
+    page_cutoffs = {}
+    moved_headings = set()
 
     def layout(index, previous):
         page, body, transform = page_layout(index, previous)
-        if index in cutoffs:
-            body = pymupdf.Rect(body.x0, body.y0, body.x1, cutoffs[index])
+        if index in page_cutoffs:
+            body = pymupdf.Rect(body.x0, body.y0, body.x1, page_cutoffs[index])
         return page, body, transform
 
     while True:
         story = pymupdf.Story(html, user_css=_CSS, archive=assets)
-        positions = {}
-        ends = {}
+        block_starts = {}
+        finding_ends = {}
 
         def record(position):
             if not position.id or pymupdf.Rect(position.rect).is_empty:
                 return
             if position.open_close & 1:
-                positions.setdefault(position.id, (position.page_num - 1, position.rect[1]))
+                block_starts.setdefault(position.id, (position.page_num - 1, position.rect[1]))
             if position.id.startswith("end-") and position.open_close & 2:
-                ends[position.id] = (position.page_num - 1, position.rect[3])
+                finding_ends[position.id] = (position.page_num - 1, position.rect[3])
 
         story.write(None, layout, positionfn=record)
-        orphan = next(((key, index, y) for key, (index, y) in positions.items() if key.startswith("keep-")
-                       and index != positions.get(key.replace("keep-", "start-", 1), (-1, 0))[0]), None)
+        orphan = next(((key, index, y) for key, (index, y) in block_starts.items() if key.startswith("keep-")
+                       and index != block_starts.get(key.replace("keep-", "start-", 1), (-1, 0))[0]), None)
         if orphan is None:
-            return pymupdf.Story(html, user_css=_CSS, archive=assets), layout, positions, ends
+            return pymupdf.Story(html, user_css=_CSS, archive=assets), layout, block_starts, finding_ends
         key, index, y = orphan
         _, body, _ = layout(index, pymupdf.Rect(0, 0, 1, 1))
-        if key in moved or y - 1 <= body.y0:
+        if key in moved_headings:
+            raise RuntimeError("The PDF heading is still separated from its content after moving it.")
+        if y - 1 <= body.y0:
             raise RuntimeError("The PDF heading and its first line do not fit on a page.")
-        cutoffs[index] = y - 1
-        moved.add(key)
+        page_cutoffs[index] = y - 1
+        moved_headings.add(key)
 
 
 def _start(key: str, value: str) -> str:

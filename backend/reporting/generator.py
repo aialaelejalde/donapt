@@ -16,6 +16,7 @@ from backend.environmental_data.location import COUNTRY_NAMES
 from backend.integrations import openai
 from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import UnsafeAddress, validated_https_hostname
+from backend.integrations.temporary_process import SafeWorkerError
 from backend.settings import REPORTING_MODEL, REPORTING_OUTPUT_TOKENS, REPORTING_REASONING_EFFORT
 from backend.technical_extraction.catalogue import CATEGORIES, PARAMETERS
 
@@ -25,6 +26,7 @@ from .report import (
 )
 
 _PROMPT = Path(__file__).with_name("prompts") / "report_generation.txt"
+_TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 _STATUS_LABELS = {
     "incompatible": "Incompatible",
     "potential_risk": "Potential risk",
@@ -89,10 +91,24 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
         "truncation": "disabled",
     }
 
+    failure_message = "The report wording could not be generated."
+    failure: Exception
     for _ in range(2):
         check_cancelled()
         try:
             response = openai.create_response(payload)
+        except openai.OpenAIRequestError as error:
+            if error.code != "provider_timeout" and error.status not in _TRANSIENT_HTTP_STATUSES:
+                raise ReportGenerationError(failure_message) from error
+            failure = error
+            continue
+        except SafeWorkerError as error:
+            failure = error
+            continue
+        except ValueError:
+            raise ReportGenerationError(failure_message) from ValueError("Invalid report request configuration.")
+
+        try:
             output = openai.completed_output(response)
             if any(item["type"] == "function_call" for item in output):
                 raise ValueError("Unexpected tool call.")
@@ -100,10 +116,11 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
                 raise ValueError("Incomplete report wording.")
             wording = ReportWording.model_validate(openai.read_output_json(output, reject_duplicate_keys=True))
             _validate_wording(wording, categories, statuses, names)
-        except (ValueError, RuntimeError, OSError):
+        except ValueError:
+            failure = ValueError("Invalid report response.")
             continue
         return _compose(data, assessment_date, categories, statuses, names, wording)
-    raise ReportGenerationError("The report wording could not be generated.")
+    raise ReportGenerationError(failure_message) from failure
 
 
 def _serialize_evidence(value: object) -> dict:
@@ -129,7 +146,7 @@ def _public_names(data: ReportingData) -> dict[str, str]:
 
 
 def _validate_wording(wording: ReportWording, categories: dict, statuses: dict, names: dict[str, str]) -> None:
-    """Validate the structure and completeness of the generated report content."""
+    """Check finding IDs, grouping, and names."""
     ids = [key for row in wording.findings for key in row.finding_ids]
     if len(ids) != len(statuses) or set(ids) != statuses.keys():
         raise ValueError("Invalid report finding IDs.")
@@ -154,17 +171,25 @@ def _compose(
 ) -> AssessmentReport:
     """Combine assessment results and generated content into the final report."""
     positions = {key: index for index, key in enumerate(statuses)}
-    rows = sorted(wording.findings, key=lambda row: min(positions[key] for key in row.finding_ids))
+    status_priority = {status: index for index, status in enumerate(_STATUS_LABELS)}
+    display_rows = (
+        row for row in wording.findings
+        if statuses[row.finding_ids[0]] in status_priority
+    )
+    rows = sorted(
+        display_rows,
+        key=lambda row: (
+            status_priority[statuses[row.finding_ids[0]]],
+            min(positions[key] for key in row.finding_ids),
+        ),
+    )
     grouped: dict[str, list[ReportFinding]] = {category: [] for category in CATEGORIES}
-    for status, label in _STATUS_LABELS.items():
-        for row in rows:
-            key = row.finding_ids[0]
-            if statuses[key] != status:
-                continue
-            grouped[categories[key]].append(ReportFinding(
-                names[key] if row.name is None else row.name,
-                label, row.equipment_requirements, row.assessment,
-            ))
+    for row in rows:
+        key = row.finding_ids[0]
+        grouped[categories[key]].append(ReportFinding(
+            names[key] if row.name is None else row.name,
+            _STATUS_LABELS[statuses[key]], row.equipment_requirements, row.assessment,
+        ))
 
     equipment_type = data.equipment.type.value
     country = str(data.answers["country"])
@@ -186,7 +211,7 @@ def _compose(
 
 
 def _sources(data: ReportingData) -> tuple[ReportSource, ...]:
-    """Retrieve the technical documents used in the assessment that have valid HTTPS links."""
+    """List the used documents with well-formed HTTPS links."""
     urls = {}
     for document_id, url in data.document_urls:
         try:

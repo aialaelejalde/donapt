@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.technical_extraction.schema import Nonblank
 
+_MAX_FINDING_ENUM_VALUES = 1_000
+_MAX_FINDING_ENUM_CHARACTERS = 15_000
+
 REPORT_NOTICE = (
     "This is a preliminary technical assessment. It does not replace professional inspection, "
     "physical tests, or checks of the equipment's safety and operation. The assessment of "
@@ -90,6 +93,7 @@ class ReportWording(BaseModel):
 def report_wording_schema(finding_ids: tuple[str, ...]) -> dict:
     """Build the JSON schema and include valid finding IDs within the schema limits."""
     schema = ReportWording.model_json_schema()
-    if 0 < len(finding_ids) <= 1000 and sum(map(len, finding_ids)) <= 15_000:
+    if (0 < len(finding_ids) <= _MAX_FINDING_ENUM_VALUES
+            and sum(map(len, finding_ids)) <= _MAX_FINDING_ENUM_CHARACTERS):
         schema["$defs"]["FindingWording"]["properties"]["finding_ids"]["items"]["enum"] = list(finding_ids)
     return schema
