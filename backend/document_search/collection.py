@@ -167,10 +167,13 @@ class DocumentCollection:
                 _LOGGER.info("Skipping candidate with an invalid document or source URL.")
                 continue
             key = url_deduplication_key(candidate.document_url)
-            if key not in self._reviewed:
+            reviewed = self._reviewed.get(key)
+            if reviewed is None:
                 record = CandidateRecord(candidate)
                 self._round_records[key] = record
                 return record
+            if reviewed.legal_review is not None and reviewed.legal_review.decision == "technical_unavailable":
+                self._round_records.setdefault(key, reviewed)
 
     def record_legal_review(self, record: CandidateRecord, result: LegalReviewResult) -> None:
         """Count a new legal submission and retain its result regardless of outcome."""

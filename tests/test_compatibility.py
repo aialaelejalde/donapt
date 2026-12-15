@@ -68,6 +68,43 @@ def get(result, key="R1"):
     return next(row for row in result.reporting_data.findings if row.requirement_id == key)
 
 
+def test_unknown_variant_cannot_be_confirmed_by_contextual_evaluation(monkeypatch):
+    def evaluate(context):
+        reply = response(context)
+        for row in reply["evaluations"]:
+            row["status"] = "compatible"
+        return reply
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", evaluate)
+    assessment = replace(inputs([requirement(models=["Model-A"])]), variant_status="unknown")
+
+    assert get(assess(assessment)).status == "not_confirmed"
+
+
+@pytest.mark.parametrize(("variant_status", "option", "expected"), [
+    ("unknown", "common", "compatible"),
+    ("unknown", "scoped", "not_confirmed"),
+    ("specified", "scoped", "compatible"),
+    ("not_specified", "scoped", "compatible"),
+])
+def test_variant_scope_limits_alternatives_only_when_unknown(monkeypatch, variant_status, option, expected):
+    rows = [
+        requirement(alternative_group="G", alternative_option="common"),
+        requirement(alternative_group="G", alternative_option="scoped", models=["Model-A"]),
+    ]
+
+    def evaluate(context):
+        reply = response(context)
+        reply["evaluations"][0].update(status="compatible", compatible_option=option)
+        return reply
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", evaluate)
+    result = assess(replace(inputs(rows), model="Model-A", variant_status=variant_status))
+    finding = get(result, "G")
+    assert finding.status == expected
+    assert finding.compatible_option == (option if expected == "compatible" else None)
+
+
 @pytest.mark.parametrize(("frequency", "obligation", "expected"), [
     (50, "required", "compatible"), (60, "required", "incompatible"),
     (60, "recommended", "potential_risk"),

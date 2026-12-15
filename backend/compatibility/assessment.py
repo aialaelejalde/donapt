@@ -35,14 +35,19 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     condition = direct_evaluation.reported_condition(answers, condition_id)
     deterministic = {condition_id: condition}
     pending = {}
+    variant_findings = {}
+    unknown_variant = inputs.variant_status == "unknown"
     for key, assignment in assignments.items():
+        if unknown_variant and all(requirements[member].models for member in assignment.members):
+            variant_findings[key] = _unknown_variant_finding(assignment, evidence)
+            continue
         finding = None
         if assignment.alternative_group is None:
             item = requirements[key]
             if item.value == "unknown":
                 finding = Finding(key, "uncertain", "not_confirmed",
                                   "The specification is not documented in the available information.", (), "python")
-            elif inputs.variant_status != "unknown" or not item.models:
+            else:
                 finding = direct_evaluation.evaluate(key, requirements, answers, environment)
         if finding is None:
             pending[key] = assignment
@@ -94,10 +99,15 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
             findings, diagnostics, originals, unidentified = contextual_validation.validate_response(
                 raw, pending, deterministic, requirements, evidence, extraction.incomplete_options,
             )
+            if unknown_variant:
+                findings = tuple(
+                    _limit_variant_option(finding, pending, requirements, evidence) for finding in findings
+                )
             technical_failure = any(finding.synthetic for finding in findings)
         if has_notes and unidentified:
             limitations += ("The check for conflicts with the additional information was incomplete.",)
 
+    findings += tuple(variant_findings.values())
     outcome = result.summarize(
         findings, assignments, requirements, limitations,
         technical_failure or inputs.document_collection_incomplete_due_to_error,
@@ -107,6 +117,27 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     trace = _prepare_trace(inputs, requirements, assignments, evidence, findings, originals)
     return AssessmentResult(reporting_data, diagnostics, originals, extraction.diagnostics,
                             extraction.retrieval_diagnostics, trace)
+
+
+def _unknown_variant_finding(assignment, evidence):
+    """Create a Not confirmed finding when the exact equipment version is unknown."""
+    prefixes = tuple(f"doc:{member}:" for member in assignment.members)
+    refs = tuple(ref for ref in evidence if ref.startswith(prefixes))
+    return Finding(assignment.requirement_id, "uncertain", "not_confirmed",
+                   "The exact equipment version is not known.", refs, "python")
+
+
+def _limit_variant_option(finding, pending, requirements, evidence):
+    """Prevent conclusive findings for requirements that depend on an unknown equipment version."""
+    assignment = pending.get(finding.requirement_id)
+    if assignment is None:
+        return finding
+    members = tuple(requirements[member] for member in assignment.members)
+    if finding.status == "compatible":
+        members = tuple(item for item in members if item.alternative_option == finding.compatible_option)
+    if any(item.models for item in members) and finding.status != "not_confirmed":
+        return _unknown_variant_finding(assignment, evidence)
+    return finding
 
 
 def _index(extracted_requirements):

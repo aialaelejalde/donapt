@@ -1,9 +1,12 @@
 """Tests the complete assessment workflow and its lifecycle."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from inspect import getsource
+from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic, sleep
 from unittest.mock import Mock, call
@@ -18,7 +21,8 @@ from backend.document_search import search as document_search
 from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate
 from backend.environmental_data import climate
-from backend.environmental_data.location import Location
+from backend.environmental_data.location import Location, search_locations, select_location
+from backend.integrations.openai import count_input_tokens
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
 from backend.integrations.open_meteo import OpenMeteoError
 from backend.integrations.temporary_process import SafeWorkerError
@@ -26,11 +30,13 @@ from backend.legal_review import interpreter
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.legal_review.validator import OPERATIONS
 from backend.reporting import generator
+from backend.reporting.pdf import generate_pdf
 from backend.technical_extraction import extraction
 from backend.technical_extraction.schema import DocumentSource
 from backend.technical_extraction.validation import UnusableExtractionError, ValidationDiagnostic, validate_extraction
 from backend.workflow import run
 from backend.workflow.inputs import prepare_assessment_input
+from backend.workflow import lifecycle as lifecycle_module
 from backend.workflow.lifecycle import EvaluationLifecycle
 from test_compatibility import requirement as compatibility_requirement
 from test_legal_review import assessment_rows
@@ -1299,7 +1305,8 @@ def test_lifecycle_stops_after_inflight_extraction_and_cleans_safely(lifecycle, 
         assert manager.snapshot("owner", evaluation.id).state == "running"
         with pytest.raises(KeyError):
             manager.snapshot("other", evaluation.id)
-        stopped = getattr(manager, stop)("owner", evaluation.id)
+        stopped = (manager.cancel("owner", evaluation.id, attempt_id=evaluation.attempt_id)
+                   if stop == "cancel" else manager.abandon("owner", evaluation.id))
         assert stopped.state == ("cancelled" if stop == "cancel" else "abandoned")
         assert workspace.exists()
         with pytest.raises(RuntimeError, match="active evaluation"):
@@ -1337,7 +1344,7 @@ def test_lifecycle_discards_late_report_and_does_not_affect_another_session(life
     first_path = root / f"assessment-{one.id}"
     try:
         assert entered.wait(15)
-        manager.cancel("one", one.id)
+        manager.cancel("one", one.id, attempt_id=one.attempt_id)
         completed = _wait_state(manager, "two", two.id, "completed")
         assert completed.report.model == "X200"
         assert first_path.exists()
@@ -1357,7 +1364,7 @@ def test_lifecycle_cancelled_clarification_discards_documents_but_keeps_form(lif
     workspace = root / f"assessment-{evaluation.id}"
     assert list(workspace.glob("*.pdf"))
 
-    cancelled = manager.cancel("owner", evaluation.id)
+    cancelled = manager.cancel("owner", evaluation.id, attempt_id=evaluation.attempt_id)
 
     assert cancelled.state == "cancelled" and cancelled.clarification_id is None
     assert manager.review("owner", evaluation.id) == initial.original_form
@@ -1380,7 +1387,7 @@ def test_lifecycle_cancellation_prevents_report_provider_retry(lifecycle, form, 
     evaluation = manager.start("owner", _initial_input(form))
     try:
         assert entered.wait(15)
-        assert manager.cancel("owner", evaluation.id).state == "cancelled"
+        assert manager.cancel("owner", evaluation.id, attempt_id=evaluation.attempt_id).state == "cancelled"
     finally:
         release.set()
     workspace = root / f"assessment-{evaluation.id}"
@@ -1658,7 +1665,7 @@ def test_discarded_evaluations_do_not_reuse_results(lifecycle, form, integrated_
     old_workspace = root / f"assessment-{entry.id}"
     assert old_workspace.exists()
     if reason == "cancelled":
-        manager.cancel("owner", entry.id)
+        manager.cancel("owner", entry.id, attempt_id=entry.attempt_id)
         restarted = manager.retry("owner", entry.id, initial, attempt_id=paused.attempt_id)
     else:
         if reason == "expired":
@@ -1672,3 +1679,306 @@ def test_discarded_evaluations_do_not_reuse_results(lifecycle, form, integrated_
     assert restarted.id != entry.id and not old_workspace.exists()
     _wait_state(manager, "owner", restarted.id, "awaiting_clarification")
     assert services.legal.call_count == services.identity.call_count == 2
+
+
+def test_start_replays_once_and_does_not_restart_an_expired_evaluation(lifecycle, form, integrated_backend):
+    manager, clock, _ = lifecycle
+    initial = _initial_input(form)
+    entry = manager.start("owner", initial, start_key="first")
+    completed = _wait_state(manager, "owner", entry.id, "completed")
+
+    assert manager.start("owner", initial, start_key="first") == completed
+    with pytest.raises(ValueError, match="different data"):
+        manager.start("owner", _initial_input(form, frequency="60"), start_key="first")
+
+    clock.return_value += 3600
+    with pytest.raises(KeyError):
+        manager.start("owner", initial, start_key="first")
+    with pytest.raises(KeyError):
+        manager.start("owner", initial, start_key="stale", attempt_id=completed.attempt_id)
+    integrated_backend.report.assert_called_once()
+
+
+def test_stale_cancel_does_not_stop_a_new_attempt(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    started, release = Event(), Event()
+    report = integrated_backend.report.side_effect
+
+    def report_on_retry(*args):
+        if integrated_backend.report.call_count == 1:
+            raise RuntimeError("Report wording failed")
+        started.set()
+        assert release.wait(15)
+        return report(*args)
+
+    integrated_backend.report.side_effect = report_on_retry
+    entry = manager.start("owner", _initial_input(form))
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    retried = manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    try:
+        assert started.wait(15)
+        result = manager.cancel("owner", entry.id, attempt_id=failed.attempt_id)
+        assert result.state == "running" and result.attempt_id == retried.attempt_id
+    finally:
+        release.set()
+    _wait_state(manager, "owner", entry.id, "completed")
+
+
+def test_review_restores_confirmed_location_and_resumes_same_evaluation(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
+                        latitude=43.26, longitude=-2.93, elevation=19)
+    initial = _initial_input(form, location=location)
+    integrated_backend.archive.side_effect = OpenMeteoError("Archive unavailable")
+    report = integrated_backend.report.side_effect
+
+    def report_on_retry(*args):
+        if integrated_backend.report.call_count == 1:
+            raise RuntimeError("Report wording failed")
+        return report(*args)
+
+    integrated_backend.report.side_effect = report_on_retry
+    entry = manager.start("owner", initial)
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    raw, confirmed_location = manager.review_details("owner", entry.id)
+    assert raw == initial.original_form and confirmed_location == location
+    submitted = prepare_assessment_input(raw, started_at=STARTED_AT, location=confirmed_location)
+    current = manager.start("owner", submitted, attempt_id=failed.attempt_id, start_key="review")
+    assert current.id == entry.id
+    _wait_state(manager, "owner", entry.id, "completed")
+    integrated_backend.environment.assert_called_once()
+    integrated_backend.extract.assert_called_once()
+
+
+def test_retry_recovers_a_legal_failure_seen_again_after_model_clarification(
+    lifecycle, form, integrated_backend,
+):
+    manager, _, _ = lifecycle
+    services = integrated_backend
+    failed_candidate = DocumentCandidate("https://publisher.example/failed.pdf", PRIMARY, "observed_link")
+    variant_candidate = next(services.search.side_effect)[0]
+    services.search.side_effect = [[failed_candidate, variant_candidate], [failed_candidate], [], [], []]
+    authorized = services.legal.return_value
+    unavailable = run.LegalReviewResult("technical_unavailable", WebReview("technical_unavailable", None, {}))
+    services.legal.side_effect = [unavailable, authorized, authorized]
+    services.identity.side_effect = [
+        _match_with_variants("X100-A"), DocumentIdentity("mismatch", "Different model.", []), MATCH,
+    ]
+    entry = manager.start("owner", _initial_input(form))
+    paused = _wait_state(manager, "owner", entry.id, "awaiting_clarification")
+    manager.answer("owner", entry.id, paused.clarification_id, "detected", "X100-A")
+    failed = _wait_state(manager, "owner", entry.id, "failed")
+    assert services.legal.call_count == 2
+
+    manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    completed = _wait_state(manager, "owner", entry.id, "completed")
+    assert completed.report.model == "X100-A"
+    assert services.legal.call_args.args[0] == failed_candidate.document_url
+    assert services.legal.call_count == 3 and services.search.call_count == 5
+
+
+def test_temporary_directory_is_protected_during_shutdown(tmp_path, form, integrated_backend):
+    root = tmp_path / "work"
+    manager = EvaluationLifecycle(root)
+    entered, release = Event(), Event()
+    original = integrated_backend.extract.return_value
+
+    def extract(*args):
+        entered.set()
+        assert release.wait(15)
+        return original
+
+    integrated_backend.extract.side_effect = extract
+    entry = manager.start("owner", _initial_input(form))
+    workspace = root / f"assessment-{entry.id}"
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            assert entered.wait(15)
+            stopping = pool.submit(manager.close)
+            _wait_state(manager, "owner", entry.id, "abandoned")
+            with pytest.raises(RuntimeError, match="already in use"):
+                EvaluationLifecycle(root)
+            assert workspace.is_dir() and not stopping.done()
+        finally:
+            release.set()
+        stopping.result(timeout=15)
+    assert not workspace.exists()
+    reopened = EvaluationLifecycle(root)
+    reopened.close()
+
+
+def test_cleanup_retries_transient_file_error(lifecycle, form, integrated_backend, monkeypatch):
+    manager, _, root = lifecycle
+    integrated_backend.identity.return_value = _match_with_variants("X100-A")
+    entry = manager.start("owner", _initial_input(form))
+    paused = _wait_state(manager, "owner", entry.id, "awaiting_clarification")
+    workspace = root / f"assessment-{entry.id}"
+    original = lifecycle_module.rmtree
+    cleanup = Mock()
+
+    def remove(path):
+        cleanup(path)
+        if cleanup.call_count == 1:
+            raise PermissionError("File still in use")
+        original(path)
+
+    monkeypatch.setattr(lifecycle_module, "rmtree", remove)
+    manager.cancel("owner", entry.id, attempt_id=paused.attempt_id)
+    assert workspace.exists()
+    manager.expire()
+    assert not workspace.exists()
+    assert cleanup.call_args_list == [call(workspace), call(workspace)]
+
+
+def _journey_transport(_adapter, request, **_kwargs):
+    """Return HTTP fixtures in both the test process and its workers."""
+    import io
+    import json
+    import os
+    from pathlib import Path
+    from urllib.parse import parse_qs, urlsplit
+
+    import requests
+
+    root = Path(os.environ["DONAPT_JOURNEY_FIXTURES"])
+    fixtures = json.loads((root / "responses.json").read_text(encoding="utf-8"))
+    url = urlsplit(request.url)
+    content_type = "application/json"
+    label = url.path
+    if url.hostname == "publisher.example":
+        if url.path == "/catalog":
+            content_type = "text/html"
+            body = b'<a href="/manual.pdf?edition=1">X100 technical manual PDF</a>'
+        else:
+            assert request.url == "https://publisher.example/manual.pdf?edition=1"
+            content_type = "application/pdf"
+            body = (root / "manual.pdf").read_bytes()
+    else:
+        if url.hostname == "api.exa.ai":
+            assert json.loads(request.body)["query"].startswith("Acme X100")
+            output = {"results": [{"url": "https://publisher.example/catalog"}]}
+            label = "discovery"
+        elif url.hostname == "geocoding-api.open-meteo.com":
+            output = fixtures["location"]
+            label = "location"
+        elif url.hostname == "archive-api.open-meteo.com":
+            assert parse_qs(url.query)["end_date"] == ["2026-10-31"]
+            output = fixtures["climate"]
+            label = "archive"
+        elif url.path == "/v1/responses/input_tokens":
+            output = {"input_tokens": 1000}
+            label = "token_count"
+        else:
+            assert url.hostname == "api.openai.com" and url.path == "/v1/responses"
+            payload = json.loads(request.body)
+            label = payload["text"]["format"]["name"]
+            if label == "report_generation":
+                report_input = json.loads(payload["input"])
+                assert "document_urls" not in report_input["reporting_data"]
+                data = {
+                    "equipment_description": None,
+                    "assessment_summary": "Check the facility supply before donation.",
+                    "findings": {
+                        key: {"name": None if key in report_input["predefined_public_names"] else "Supply check",
+                              "equipment_requirements": "Follow the manual.", "assessment": "Verify the supply."}
+                        for key in payload["text"]["format"]["schema"]["properties"]["findings"]["required"]
+                    },
+                    "recommended_actions": [],
+                }
+            else:
+                data = fixtures[label]
+            output = {"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": json.dumps(data)}]},
+            ]}
+        body = json.dumps(output).encode()
+    with (root / "calls.txt").open("a", encoding="utf-8") as calls:
+        calls.write(label + "\n")
+    response = requests.Response()
+    response.status_code = 200
+    response.url = request.url
+    response.headers["Content-Type"] = content_type
+    response.raw = io.BytesIO(body)
+    return response
+
+
+def test_offline_journey_runs_production_modules_from_form_to_pdf(form, monkeypatch, tmp_path, request):
+    root = tmp_path / "evaluations"
+    manager = EvaluationLifecycle(root)
+    request.addfinalizer(manager.close)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 60), "X100 Manual")
+        page.insert_text((40, 86), "Use 50 to less than 60 Hz.")
+        pdf.save(tmp_path / "manual.pdf")
+    unknown = {"value": "unknown", "evidence": []}
+    title_evidence = [{"document_id": "doc_1", "page": 1, "quote": "X100 Manual"}]
+    fixtures = {
+        "location": {"results": [
+            {"id": 1, "name": "Bilbao", "country_code": "ES", "country": "Spain",
+             "latitude": 43.26, "longitude": -2.93, "elevation": 19},
+        ]},
+        "climate": {
+            "timezone": "GMT", "utc_offset_seconds": 0,
+            "hourly_units": {"temperature_2m": "°C", "relative_humidity_2m": "%"},
+            "hourly": {"time": ["2021-11-01T00:00"], "temperature_2m": [20], "relative_humidity_2m": [55]},
+        },
+        "legal_review": {"operations": assessment_rows()},
+        "document_identity": {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence, "variants": []},
+        "technical_extraction": {
+            "equipment": {"type": unknown, "description": unknown},
+            "sources": [{"document_id": "doc_1", "title": "X100 Manual", "title_type": "original",
+                         "evidence": title_evidence}],
+            "requirements": [compatibility_requirement(evidence=[
+                {"document_id": "doc_1", "page": 1, "quote": "Use 50 to less than 60 Hz."},
+            ]).model_dump(mode="json")],
+        },
+        "compatibility_evaluation": {"evaluations": [], "deterministic_revisions": []},
+    }
+    (tmp_path / "responses.json").write_text(json.dumps(fixtures), encoding="utf-8")
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    existing_path = os.environ["PYTHONPATH"]
+    guard = Path(existing_path.split(os.pathsep)[0], "sitecustomize.py").read_text(encoding="utf-8")
+    (startup / "sitecustomize.py").write_text(
+        guard + "\n" + getsource(_journey_transport)
+        + "\nimport requests\nrequests.adapters.HTTPAdapter.send = _journey_transport\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(startup) + os.pathsep + existing_path)
+    monkeypatch.setenv("DONAPT_JOURNEY_FIXTURES", str(tmp_path))
+    monkeypatch.setenv("EXA_API_KEY", "offline")
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _journey_transport)
+    monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
+    monkeypatch.setattr(document_identity, "count_input_tokens", count_input_tokens)
+
+    options = search_locations("Bilbao", "ES")
+    location = select_location(options, 1)
+    initial = _initial_input(form | {"locality": "Bilbao"}, location=location)
+    initial = prepare_assessment_input(
+        initial.original_form | {"equipment_notes": "Facility supply checked."},
+        started_at=STARTED_AT, location=location,
+    )
+    started = manager.start("owner", initial, start_key="journey")
+    finished = _wait_state(manager, "owner", started.id, "completed")
+    report = finished.report
+    assert report.location == "Bilbao, Spain" and report.assessment_date == initial.local_date
+    assert report.outcome == "Further assessment required"
+    assert [(source.title, source.url) for source in report.sources] == [("X100 Manual", DOWNLOAD_URL)]
+    assert any(finding.name == "Supply frequency" and finding.status == "Compatible"
+               for category in report.categories for finding in category.findings)
+    assert not list(root.glob("assessment-*"))
+
+    calls = (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
+    filename, content = generate_pdf(report)
+    assert filename == "donapt_Acme_X100_2026-12-01.pdf"
+    with pymupdf.open(stream=content, filetype="pdf") as pdf:
+        assert any(report.outcome in page.get_text() for page in pdf)
+        assert any(link.get("uri") == DOWNLOAD_URL for page in pdf for link in page.get_links())
+    assert calls == (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
+    assert calls.count("legal_review") == 2 and calls.count("discovery") == 4
+    assert [name for name in calls if name in {
+        "location", "document_identity", "technical_extraction", "archive", "compatibility_evaluation",
+        "report_generation",
+    }] == ["location", "document_identity", "technical_extraction", "archive",
+           "compatibility_evaluation", "report_generation"]
