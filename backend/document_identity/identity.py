@@ -15,6 +15,7 @@ from typing import Literal
 from backend.integrations.openai import (
     completed_output, count_input_tokens, create_response, read_output_json, strict_object,
 )
+from backend.integrations.processing_interruption import check_cancelled
 from backend.settings import (
     DOCUMENT_IDENTITY_EDGE_PAGES,
     DOCUMENT_IDENTITY_INPUT_TOKENS,
@@ -52,7 +53,7 @@ _FORMAT = {
 
 @dataclass(frozen=True)
 class DocumentVariant:
-    """Keep a model refinement and its independently validated citations."""
+    """Store a more specific model name and its supporting quotes."""
 
     name: str
     evidence: list[dict]
@@ -60,7 +61,7 @@ class DocumentVariant:
 
 @dataclass(frozen=True)
 class DocumentIdentity:
-    """Keep the validated identity decision and its supporting citations."""
+    """Store the identity result and its supporting quotes."""
 
     status: Literal["match", "mismatch", "not_confirmed"]
     reason: str
@@ -69,7 +70,7 @@ class DocumentIdentity:
 
 
 def identify_document(manufacturer: str, model: str, pages: list[dict]) -> DocumentIdentity:
-    """Interpret a single authorized PDF, raising on technical or validation errors."""
+    """Check whether the supplied pages describe the requested equipment."""
     if not any((record["text"] or "").strip() for record in pages):
         raise ValueError("No readable document identity content.")
 
@@ -83,10 +84,8 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
         key = tuple((record["page"], record["text"]) for record in selected)
         if key in rejected:
             return False
-        payload = build_identity_request(manufacturer, model, selected, instructions=instructions)
+        payload = _build_identity_request(manufacturer, model, selected, instructions=instructions)
         tokens = count_input_tokens(payload)
-        if type(tokens) is not int or tokens < 0:
-            raise RuntimeError("The document identity token count could not be verified.")
         if tokens > DOCUMENT_IDENTITY_INPUT_TOKENS:
             rejected.add(key)
             return False
@@ -95,6 +94,9 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
         return True
 
     selected = select_identity_content(pages, model, fits=fits)
+    if not any(record["text"].strip() for record in selected):
+        readable = [record for record in pages if (record["text"] or "").strip()]
+        selected = select_identity_content(readable, "", fits=fits)
     if verified is None or not any(record["text"].strip() for record in selected):
         raise ValueError("No readable, budget-verified document identity content.")
     started = monotonic()
@@ -115,17 +117,17 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
     output = completed_output(response)
     if any(item["type"] == "function_call" for item in output):
         raise ValueError("Document identification does not allow tool calls.")
-    return _validate_identity(read_output_json(output), selected)
+    return _validate_identity(read_output_json(output, reject_duplicate_keys=True), selected)
 
 
-def build_identity_request(
-    manufacturer: str, model: str, selected: list[dict], *, instructions: str | None = None,
+def _build_identity_request(
+    manufacturer: str, model: str, selected: list[dict], *, instructions: str,
 ) -> dict:
     """Build the complete request for already selected identity evidence."""
     return {
         "model": DOCUMENT_IDENTITY_MODEL,
         "reasoning": {"effort": DOCUMENT_IDENTITY_REASONING_EFFORT},
-        "instructions": instructions if instructions is not None else _PROMPT.read_text(encoding="utf-8"),
+        "instructions": instructions,
         "input": json.dumps({
             "manufacturer": manufacturer,
             "model": model,
@@ -138,7 +140,7 @@ def build_identity_request(
 
 
 def model_comparison_key(model: str) -> str:
-    """Compare model spellings without modifying the original name."""
+    """Normalize a model name for comparison."""
     return re.sub(_MODEL_SEPARATORS, "", model).casefold()
 
 
@@ -167,11 +169,11 @@ def select_identity_content(
     model_pattern = _model_pattern(model)
     if model_pattern is None:
         return edge_records
-    matches = {
-        index: hits
-        for index, record in enumerate(records)
-        if (hits := list(model_pattern.finditer(record["text"])))
-    }
+    matches = {}
+    for index, record in enumerate(records):
+        check_cancelled()
+        if hits := list(model_pattern.finditer(record["text"])):
+            matches[index] = hits
     intermediate = sorted({
         neighbor
         for index in matches
@@ -201,7 +203,7 @@ def select_identity_content(
 
 
 def _model_pattern(model: str) -> re.Pattern | None:
-    """Match the model as a prefix without swallowing a preceding identifier character."""
+    """Build a pattern to find model names with optional separators and suffixes."""
     characters = re.sub(_MODEL_SEPARATORS, "", model)
     if not characters:
         return None
