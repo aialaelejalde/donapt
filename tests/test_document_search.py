@@ -5,10 +5,62 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from backend.document_identity.identity import DocumentIdentity
 from backend.document_search import provenance, search
+from backend.document_search.collection import DocumentCollection, LegalReviewResult
 from backend.document_search.provenance import DocumentCandidate, discover_document_candidates
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PageResponse
+from backend.legal_review.interpreter import WebReview
+
+
+PRIMARY = "https://publisher.example/catalog"
+MATCH = DocumentIdentity("match", "Manual for the model.", [{"page": 1, "quote": "X100 Manual"}])
+
+
+def test_collection_uses_latest_identity_to_decide_reevaluation():
+    candidates = [DocumentCandidate(f"https://publisher.example/{i}.pdf", PRIMARY, "observed_link") for i in range(3)]
+    search_documents = Mock(side_effect=[candidates, [], [], [], []])
+    review = LegalReviewResult("authorized", WebReview("authorized", [], {}))
+    documents = DocumentCollection("Acme", "X100", search.build_document_queries, search_documents)
+    for candidate in candidates[:3]:
+        record = documents.next_candidate()
+        assert record.candidate == candidate
+        documents.record_legal_review(record, review)
+        documents.record_identity(record, MATCH)
+
+    documents.change_model("X100-A")
+    for outcome in (
+        DocumentIdentity("mismatch", "Other model.", MATCH.evidence),
+        None,
+        DocumentIdentity("not_confirmed", "Not enough evidence.", []),
+    ):
+        record = documents.next_candidate()
+        assert record.identities["X100"] == MATCH
+        documents.record_identity(record, outcome)
+
+    documents.change_model("X100")
+    eligible = documents.next_candidate()
+    assert eligible.candidate == candidates[2]
+    assert eligible.identities["X100"] == MATCH
+    documents.record_identity(eligible, eligible.identities["X100"])
+    assert documents.next_candidate() is None
+    assert [document.candidate for document in documents.matches] == [candidates[2]]
+
+
+def test_identity_failure_history_does_not_leak_into_another_model_round():
+    candidate = DocumentCandidate("https://publisher.example/manual.pdf", PRIMARY, "observed_link")
+    documents = DocumentCollection("Acme", "X100", search.build_document_queries, lambda *_: [candidate])
+    record = documents.next_candidate()
+    documents.record_legal_review(record, LegalReviewResult("authorized", WebReview("authorized", [], {})))
+    assert documents.record_identity(record, None, failure="Counter unavailable.") is None
+    assert documents.identity_failures == ((candidate, "Counter unavailable."),)
+
+    documents.change_model("X100-A")
+    assert documents.identity_failures == ()
+    for status in ("mismatch", "not_confirmed"):
+        assert documents.record_identity(record, DocumentIdentity(status, "Evidence reviewed.", [])) is None
+        assert documents.identity_failures == ()
 
 
 def test_retry_reuses_search_results_after_discovery_fails(monkeypatch):

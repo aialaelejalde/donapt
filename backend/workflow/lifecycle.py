@@ -6,12 +6,13 @@ and cleanup of temporary resources.
 import logging
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import rmtree
 from tempfile import gettempdir
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 from typing import BinaryIO, Literal
 from uuid import uuid4
@@ -28,7 +29,9 @@ EvaluationState = Literal[
     "running", "awaiting_clarification", "completed", "unable_to_assess", "failed", "cancelled", "abandoned",
 ]
 ClarificationChoice = Literal["detected", "other", "unknown"]
-_EXPIRY_SECONDS = {"awaiting_clarification": 1800, "failed": 1800, "unable_to_assess": 1800, "completed": 3600}
+_EXPIRY_SECONDS = {
+    "awaiting_clarification": 1800, "failed": 1800, "unable_to_assess": 1800, "cancelled": 1800, "completed": 3600,
+}
 _WORKSPACE_NAME = re.compile(r"assessment-[0-9a-f]{32}")
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,15 +87,18 @@ class EvaluationLifecycle:
         self._root = self._root.resolve()
         self._root_lock = _lock_workspace_root(self._root)
         self._clock = clock
-        self._lock = Lock()
+        self._lock = Condition()
         self._sessions: dict[str, _Evaluation] = {}
-        self._start_requests: dict[tuple[str, str], tuple[bytes, str | None, str]] = {}
+        self._start_requests: dict[str, dict[str, tuple[bytes, str | None, str]]] = {}
+        self._released_workspaces: set[Path] = set()
         self._pending_cleanup: set[Path] = set()
+        self._cleaning = 0
         self._closed = Event()
         try:
             for path in self._root.iterdir():
                 if _WORKSPACE_NAME.fullmatch(path.name):
-                    self._remove_workspace(path)
+                    if not self._remove_workspace(path):
+                        self._pending_cleanup.add(path)
             self._janitor = Thread(target=self._sweep, name="donapt-expiry", daemon=True)
             self._janitor.start()
         except (OSError, RuntimeError):
@@ -108,76 +114,74 @@ class EvaluationLifecycle:
             raise ValueError("A session identifier is required.")
         if start_key is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", start_key):
             raise ValueError("Invalid start request key.")
-        with self._lock:
+        with self._update():
             if self._closed.is_set():
                 raise RuntimeError("The evaluation lifecycle has closed.")
-            if start_key is None:
-                return self._start_or_resume(session_id, initial, attempt_id)
-            key = (session_id, start_key)
             fingerprint = initial.form_fingerprint()
-            receipt = self._start_requests.get(key)
+            requests = self._start_requests.get(session_id, {})
+            receipt = requests.get(start_key) if start_key is not None else None
             if receipt is not None:
                 saved_form, saved_attempt, evaluation_id = receipt
                 if (saved_form, saved_attempt) != (fingerprint, attempt_id):
                     raise ValueError("This start request key was used with different data.")
                 return self._get(session_id, evaluation_id).snapshot()
-            snapshot = self._start_or_resume(session_id, initial, attempt_id)
-            self._start_requests[key] = (fingerprint, attempt_id, snapshot.id)
+            previous = self._sessions.get(session_id)
+            if previous is not None:
+                self._expire(previous, self._clock())
+                previous = self._sessions.get(session_id)
+            if attempt_id is not None:
+                if previous is None or previous.state == "abandoned":
+                    raise KeyError("Evaluation not found.")
+                if previous.attempt_id != attempt_id:
+                    return previous.snapshot()
+                snapshot = self._retry_current(previous, initial, fingerprint)
+            else:
+                if previous is not None and (previous.worker is not None
+                                             or previous.state in ("running", "awaiting_clarification")):
+                    raise RuntimeError("The session already has an active evaluation.")
+                snapshot = self._start_new(session_id, initial, fingerprint, previous)
+            if start_key is not None:
+                self._start_requests.setdefault(session_id, {})[start_key] = (fingerprint, attempt_id, snapshot.id)
             return snapshot
-
-    def _start_or_resume(
-        self, session_id: str, initial: InitialAssessmentInput, attempt_id: str | None,
-    ) -> EvaluationSnapshot:
-        """Start a new assessment or resume an existing one."""
-        previous = self._sessions.get(session_id)
-        if previous is not None and self._expire(previous, self._clock()):
-            previous = None
-        if attempt_id is not None:
-            if previous is None or previous.state == "abandoned":
-                raise KeyError("Evaluation not found.")
-            if previous.attempt_id != attempt_id:
-                return previous.snapshot()
-            return self._retry_current(previous, initial)
-        if previous is not None and (previous.worker is not None
-                                     or previous.state in ("running", "awaiting_clarification")):
-            raise RuntimeError("The session already has an active evaluation.")
-        return self._start_new(session_id, initial, previous)
 
     def retry(
         self, session_id: str, evaluation_id: str, initial: InitialAssessmentInput | None = None, *,
         attempt_id: str | None = None,
     ) -> EvaluationSnapshot:
-        """Recover the current attempt or restart it after a user action."""
-        with self._lock:
+        """Retry the current failed attempt. Return its state if the attempt ID is missing or outdated."""
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             if attempt_id != entry.attempt_id:
                 return entry.snapshot()
-            return self._retry_current(entry, initial)
+            fingerprint = initial.form_fingerprint() if initial is not None else None
+            return self._retry_current(entry, initial, fingerprint)
 
-    def _retry_current(self, entry: _Evaluation, initial: InitialAssessmentInput | None) -> EvaluationSnapshot:
+    def _retry_current(
+        self, entry: _Evaluation, initial: InitialAssessmentInput | None, fingerprint: bytes | None,
+    ) -> EvaluationSnapshot:
         """Apply the same rules to a retry or a submission from review."""
         if entry.state == "abandoned":
             raise KeyError("Evaluation not found.")
-        changed = initial is not None and initial.form_fingerprint() != entry.form_fingerprint
+        changed = fingerprint is not None and fingerprint != entry.form_fingerprint
         if entry.worker is not None or entry.state in ("running", "awaiting_clarification"):
             if changed:
                 raise RuntimeError("The session already has an active evaluation.")
             return entry.snapshot()
-        if initial is not None and (changed or entry.state == "cancelled"):
-            return self._start_new(entry.session_id, initial, entry)
+        if initial is not None and fingerprint is not None and (changed or entry.state == "cancelled"):
+            return self._start_new(entry.session_id, initial, fingerprint, entry)
         if entry.state == "failed":
             return self._resume(entry)
         return entry.snapshot()
 
     def _start_new(
-        self, session_id: str, initial: InitialAssessmentInput, previous: _Evaluation | None,
+        self, session_id: str, initial: InitialAssessmentInput, fingerprint: bytes, previous: _Evaluation | None,
     ) -> EvaluationSnapshot:
         """Start a new assessment and discard the previous one, if it exists."""
         identifier = uuid4().hex
         workspace = self._root / f"assessment-{identifier}"
         workspace.mkdir(mode=0o700)
         entry = _Evaluation(
-            identifier, session_id, workspace, initial.original_form, self._clock(), initial.form_fingerprint(),
+            identifier, session_id, workspace, initial.original_form, self._clock(), fingerprint,
             location=initial.location,
         )
         try:
@@ -185,7 +189,7 @@ class EvaluationLifecycle:
                 initial, workspace=workspace, on_stage=lambda stage: self._set_stage(entry, stage),
             )
         except Exception:
-            self._remove_workspace(workspace)
+            self._released_workspaces.add(workspace)
             raise
         if previous is not None:
             self._stop(previous, "abandoned")
@@ -203,12 +207,12 @@ class EvaluationLifecycle:
 
     def snapshot(self, session_id: str, evaluation_id: str) -> EvaluationSnapshot:
         """Return the evaluation snapshot without updating its last activity."""
-        with self._lock:
+        with self._update():
             return self._get(session_id, evaluation_id).snapshot()
 
     def touch(self, session_id: str, evaluation_id: str) -> EvaluationSnapshot:
         """Update the last activity time and return the evaluation snapshot."""
-        with self._lock:
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             entry.last_activity = self._clock()
             return entry.snapshot()
@@ -221,7 +225,7 @@ class EvaluationLifecycle:
         self, session_id: str, evaluation_id: str,
     ) -> tuple[Mapping[str, FormValue], Location | None]:
         """Return the original form and its confirmed location together."""
-        with self._lock:
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             if entry.state in ("completed", "abandoned") or entry.form is None:
                 raise RuntimeError("This evaluation is not available for review.")
@@ -232,7 +236,8 @@ class EvaluationLifecycle:
         self, session_id: str, evaluation_id: str, clarification_id: str, choice: ClarificationChoice,
         model: str | None = None, *, attempt_id: str | None = None,
     ) -> EvaluationSnapshot:
-        with self._lock:
+        """Accept a valid answer to the current model clarification only once."""
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             if attempt_id is not None and attempt_id != entry.attempt_id:
                 return entry.snapshot()
@@ -249,40 +254,42 @@ class EvaluationLifecycle:
 
     def cancel(self, session_id: str, evaluation_id: str, *, attempt_id: str) -> EvaluationSnapshot:
         """Cancel only the attempt the user saw."""
-        with self._lock:
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             if attempt_id != entry.attempt_id:
                 return entry.snapshot()
             if entry.state not in ("running", "awaiting_clarification", "cancelled"):
                 raise RuntimeError("This evaluation is no longer running.")
-            self._stop(entry, "cancelled")
+            if entry.state != "cancelled":
+                entry.last_activity = self._clock()
+                self._stop(entry, "cancelled")
             return entry.snapshot()
 
     def abandon(self, session_id: str, evaluation_id: str) -> EvaluationSnapshot:
-        with self._lock:
+        """Discard the assessment, including its form and saved results."""
+        with self._update():
             entry = self._get(session_id, evaluation_id)
             self._stop(entry, "abandoned")
             return entry.snapshot()
 
     def end_session(self, session_id: str) -> None:
         """Drop all state after the server ends the session."""
-        with self._lock:
+        with self._update():
             entry = self._sessions.get(session_id)
             if entry is not None:
                 self._stop(entry, "abandoned")
-            for key in tuple(self._start_requests):
-                if key[0] == session_id:
-                    del self._start_requests[key]
+            self._start_requests.pop(session_id, None)
 
     def expire(self) -> None:
-        with self._lock:
+        with self._update():
             now = self._clock()
             for entry in tuple(self._sessions.values()):
                 self._expire(entry, now)
-            for path in tuple(self._pending_cleanup):
-                self._remove_workspace(path)
+            self._released_workspaces.update(self._pending_cleanup)
+            self._pending_cleanup.clear()
 
     def close(self) -> None:
+        """Stop active assessments, wait for workers to finish, and clean up temporary files."""
         with self._lock:
             if self._closed.is_set():
                 return
@@ -294,8 +301,41 @@ class EvaluationLifecycle:
         self._janitor.join()
         for worker in workers:
             worker.join()
-        self.expire()
-        self._root_lock.close()
+        with self._lock:
+            self._lock.wait_for(lambda: self._cleaning == 0)
+            released = self._released_workspaces
+            pending = self._pending_cleanup
+            self._released_workspaces = set()
+            self._pending_cleanup = set()
+        try:
+            pending.update(self._cleanup_workspaces(released))
+            self._cleanup_workspaces(pending)
+        finally:
+            self._root_lock.close()
+
+    @contextmanager
+    def _update(self) -> Iterator[None]:
+        """Claim released paths under the lock, then clean them outside it."""
+        paths = set()
+        try:
+            with self._lock:
+                try:
+                    yield
+                finally:
+                    if self._released_workspaces and not self._closed.is_set():
+                        paths = self._released_workspaces
+                        self._released_workspaces = set()
+                        self._cleaning += 1
+        finally:
+            if paths:
+                failed = set()
+                try:
+                    failed = self._cleanup_workspaces(paths)
+                finally:
+                    with self._lock:
+                        self._pending_cleanup.update(failed)
+                        self._cleaning -= 1
+                        self._lock.notify_all()
 
     def _get(self, session_id: str, evaluation_id: str) -> _Evaluation:
         """Retrieve a non-expired evaluation belonging to the specified session."""
@@ -348,7 +388,7 @@ class EvaluationLifecycle:
             _LOGGER.warning("Evaluation worker failed in %s: %s", entry.stage, type(error).__name__)
             failed = True
         finally:
-            with self._lock:
+            with self._update():
                 entry.worker = None
                 if entry.stop.is_set():
                     self._release(entry)
@@ -390,12 +430,17 @@ class EvaluationLifecycle:
             self._release(entry)
 
     def _release(self, entry: _Evaluation) -> None:
-        entry.workflow = None
-        self._remove_workspace(entry.workspace)
+        if entry.workflow is not None:
+            entry.workflow = None
+            self._released_workspaces.add(entry.workspace)
         if entry.state == "abandoned" and self._sessions.get(entry.session_id) is entry:
             del self._sessions[entry.session_id]
 
-    def _remove_workspace(self, path: Path) -> None:
+    def _cleanup_workspaces(self, paths: set[Path]) -> set[Path]:
+        """Remove released workspaces and return the paths that need another try."""
+        return {path for path in paths if not self._remove_workspace(path)}
+
+    def _remove_workspace(self, path: Path) -> bool:
         try:
             if path.is_symlink():
                 path.unlink()
@@ -406,10 +451,9 @@ class EvaluationLifecycle:
         except FileNotFoundError:
             pass
         except OSError:
-            self._pending_cleanup.add(path)
             _LOGGER.warning("Evaluation temporary files could not be removed yet.")
-            return
-        self._pending_cleanup.discard(path)
+            return False
+        return True
 
     def _sweep(self) -> None:
         while not self._closed.wait(60):

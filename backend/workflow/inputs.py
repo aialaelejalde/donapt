@@ -12,14 +12,10 @@ from hashlib import sha256
 from struct import pack
 from types import MappingProxyType
 
-from pydantic import TypeAdapter
-
 from backend.compatibility.schema import ReviewedAnswers
 from backend.environmental_data.location import Location, normalize_country_code
-from backend.technical_extraction.schema import Nonblank
 
 
-_NONBLANK = TypeAdapter(Nonblank)
 _ELECTRICAL_FIELDS = ("main_source", "voltage", "frequency", "backup_power")
 FormValue = str | int | float | bool | None
 
@@ -57,7 +53,7 @@ def prepare_assessment_input(
         raise ValueError("Form values must be scalar.")
 
     data = {field: original[field] for field in ReviewedAnswers.model_fields if field in original}
-    country = normalize_country_code(_NONBLANK.validate_python(data.get("country"), strict=True))
+    country = normalize_country_code(_required_text(data.get("country"), "country"))
     if location is not None and location.country_code != country:
         raise ValueError("The selected location does not belong to the selected country.")
     data["country"] = country
@@ -73,14 +69,20 @@ def prepare_assessment_input(
             data[field] = _optional_measurement(data.get(field), field)
 
     return InitialAssessmentInput(
-        manufacturer=_NONBLANK.validate_python(original.get("manufacturer"), strict=True).strip(),
-        model=_NONBLANK.validate_python(original.get("model"), strict=True).strip(),
+        manufacturer=_required_text(original.get("manufacturer"), "manufacturer"),
+        model=_required_text(original.get("model"), "model"),
         answers=ReviewedAnswers.model_validate(data),
         location=location,
         local_date=started_at.date(),
         utc_date=started_at.astimezone(UTC).date(),
         original_form=MappingProxyType(original),
     )
+
+
+def _required_text(value: FormValue, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field}: Expected nonblank text.")
+    return value.strip()
 
 
 def _optional_measurement(value: FormValue, field: str) -> float | int | None:

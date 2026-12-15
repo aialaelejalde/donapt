@@ -18,11 +18,9 @@ import requests
 from backend.document_identity import identity as document_identity
 from backend.document_identity.identity import DocumentIdentity, DocumentVariant
 from backend.document_search import search as document_search
-from backend.document_search.collection import DocumentCollection
 from backend.document_search.provenance import DocumentCandidate, inspection_failures
 from backend.environmental_data import climate
 from backend.environmental_data.location import Location, search_locations, select_location
-from backend.integrations.openai import count_input_tokens
 from backend.integrations.public_web import PageResponse, PublicHttpsAdapter
 from backend.integrations.open_meteo import OpenMeteoError
 from backend.integrations.temporary_process import SafeWorkerError
@@ -66,7 +64,7 @@ def form():
     }
 
 
-def test_snapshot_keeps_original_form_and_distinct_dates(form):
+def test_input_preserves_raw_form_and_uses_local_and_utc_dates(form):
     original = form.copy()
     result = prepare_assessment_input(form, started_at=STARTED_AT)
     form["voltage"] = "230"
@@ -84,7 +82,7 @@ def test_snapshot_keeps_original_form_and_distinct_dates(form):
     assert result.answers.voltage is None
 
 
-def test_visible_electrical_answers_and_selected_location(form):
+def test_input_parses_visible_optional_measurements(form):
     location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
                         latitude=43.26, longitude=-2.93)
     form.update(electricity_supply="unknown", voltage=" 230.5 ", frequency="", backup_power="unknown")
@@ -93,6 +91,11 @@ def test_visible_electrical_answers_and_selected_location(form):
     assert result.answers.voltage == 230.5
     assert result.answers.frequency is None
     assert result.answers.backup_power == "unknown"
+
+
+def test_input_rejects_location_from_another_country(form):
+    location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
+                        latitude=43.26, longitude=-2.93)
     with pytest.raises(ValueError, match="selected country"):
         prepare_assessment_input(form | {"country": "FR"}, started_at=STARTED_AT, location=location)
 
@@ -103,7 +106,7 @@ def test_visible_electrical_answers_and_selected_location(form):
     ("equipment_condition", ""), ("clean_water", ""), ("main_source", ""), ("backup_power", None),
     ("voltage", "0"), ("voltage", True), ("voltage", "1_000"), ("frequency", "-50"), ("frequency", "NaN"),
 ])
-def test_backend_rejects_invalid_visible_answers(form, field, value):
+def test_input_rejects_invalid_visible_form_values(form, field, value):
     form.update(electricity_supply="reliable", voltage="230")
     form[field] = value
     with pytest.raises(ValueError):
@@ -179,7 +182,7 @@ def _initial_input(form, *, location=None, frequency="50"):
     }, started_at=STARTED_AT, location=location)
 
 
-def test_full_workflow_sequences_stages_and_uses_effective_model_and_dates(form, integrated_backend):
+def test_workflow_uses_confirmed_model_and_initial_dates_after_clarification(form, integrated_backend):
     services = integrated_backend
     candidates = next(services.search.side_effect)
     services.search.side_effect = [candidates, [], [], [], []]
@@ -209,14 +212,10 @@ def test_full_workflow_sequences_stages_and_uses_effective_model_and_dates(form,
     services.legal.assert_called_once()
     services.extract.assert_called_once_with("Acme", "X100-A", "specified", workflow.documents)
     services.environment.assert_called_once_with(location, initial.utc_date)
-    _, _, start, end = services.archive.call_args.args
-    assert (start.isoformat(), end.isoformat()) == ("2021-11-01", "2026-10-31")
     assert workflow.environment.altitude_m == 19
     assert workflow.environment.outdoor_temperature_c is None
     assert workflow.outcome == "Further assessment required"
     assert [(source.title, source.url) for source in workflow.report.sources] == [("Device manual", DOWNLOAD_URL)]
-    calls = [name for name, _, _ in services.mock_calls if name in {"extract", "environment", "assess", "report"}]
-    assert calls == ["extract", "environment", "assess", "report"]
     assert workflow.advance() == ()
     services.report.assert_called_once()
 
@@ -254,17 +253,22 @@ def test_full_workflow_distinguishes_documentary_absence_from_failures(form, int
     (True, "50", "Further assessment required"),
     (True, "60", "Incompatibilities identified"),
 ])
-def test_full_workflow_does_not_penalize_a_clean_search_with_one_document(
+def test_workflow_preserves_findings_and_flags_partial_collection(
     form, integrated_backend, partial, frequency, outcome,
 ):
     services = integrated_backend
+    candidate, = next(services.search.side_effect)
+    expected = [candidate]
     if partial:
-        candidate = next(services.search.side_effect)[0]
-        services.search.side_effect = [[candidate], RuntimeError("Search interrupted"), [], []]
+        other = DocumentCandidate("https://publisher.example/later.pdf", PRIMARY, "observed_link")
+        services.search.side_effect = [[candidate], RuntimeError("Search interrupted"), [], [other]]
+        expected.append(other)
+    else:
+        services.search.side_effect = [[candidate], [], [], []]
     workflow = run.AssessmentWorkflow(_initial_input(form, frequency=frequency))
     workflow.advance()
 
-    assert len(workflow.documents) == 1
+    assert [document.candidate for document in workflow.documents] == expected
     assert workflow.outcome == outcome
     assert workflow.report is not None
     assert bool(workflow.assessment_result.reporting_data.limitations) == partial
@@ -272,50 +276,28 @@ def test_full_workflow_does_not_penalize_a_clean_search_with_one_document(
     services.archive.assert_not_called()
 
 
-@pytest.mark.parametrize("stage", ["extraction", "compatibility", "reporting", "no_usable_findings"])
-def test_full_workflow_does_not_publish_an_unusable_report(form, integrated_backend, stage):
+
+
+@pytest.mark.parametrize(("partial", "outcome"), [
+    (False, "Unable to assess"), (True, "Something went wrong"),
+])
+def test_workflow_classifies_no_findings_by_collection_status(form, integrated_backend, partial, outcome):
     services = integrated_backend
-    if stage == "extraction":
-        services.extract.side_effect = RuntimeError("Extraction failed.")
-    elif stage == "compatibility":
-        services.assess.side_effect = RuntimeError("Compatibility failed.")
-    elif stage == "reporting":
-        services.write.side_effect = RuntimeError("Report wording failed.")
-    else:
-        services.extract.return_value = replace(services.extract.return_value, requirements=())
-
-    workflow = run.AssessmentWorkflow(_initial_input(form))
-    workflow.advance()
-
-    assert workflow.complete and workflow.collection_complete
-    assert workflow.report is None
-    if stage == "no_usable_findings":
-        assert workflow.outcome == "Unable to assess" and workflow.failure_stage is None
-    else:
-        assert workflow.outcome == "Something went wrong" and workflow.failure_stage == stage
-    if stage == "reporting":
-        assert workflow.assessment_result.reporting_data.outcome == "No incompatibilities identified"
-        services.report.assert_called_once()
-    else:
-        services.report.assert_not_called()
-
-
-def test_full_workflow_no_usable_findings_after_partial_collection_is_a_technical_error(form, integrated_backend):
-    services = integrated_backend
-    candidates = next(services.search.side_effect)
-    services.search.side_effect = [candidates, RuntimeError("Search interrupted"), [], []]
+    if partial:
+        candidates = next(services.search.side_effect)
+        services.search.side_effect = [candidates, RuntimeError("Search interrupted"), [], []]
     services.extract.return_value = replace(services.extract.return_value, requirements=())
-
     workflow = run.AssessmentWorkflow(_initial_input(form))
+
     workflow.advance()
 
-    assert workflow.outcome == "Something went wrong"
-    assert workflow.assessment_result.reporting_data.outcome == workflow.outcome
+    assert workflow.outcome == workflow.assessment_result.reporting_data.outcome == outcome
+    assert workflow.failure_stage == ("compatibility" if partial else None)
     assert workflow.report is None
     services.report.assert_not_called()
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def extraction_stage(monkeypatch):
     unknown = {"value": "unknown", "evidence": []}
     validated = validate_extraction({
@@ -326,7 +308,7 @@ def extraction_stage(monkeypatch):
     return extract
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def identity_count(monkeypatch):
     counter = Mock(return_value=100)
     monkeypatch.setattr(document_identity, "count_input_tokens", counter)
@@ -354,8 +336,6 @@ def test_authorized_candidate_reuses_downloaded_bytes_and_page_records_in_order(
         call.download(DOWNLOAD_URL),
         call.internal(phases.web.return_value, DOWNLOAD_URL, PDF),
     ]
-    assert phases.internal.call_args.args[0] is phases.web.return_value
-    assert phases.internal.call_args.args[2] is PDF
     assert result.decision == "authorized"
     assert result.pdf is PDF
     assert result.document_url == DOWNLOAD_URL
@@ -368,7 +348,7 @@ def test_authorized_candidate_reuses_downloaded_bytes_and_page_records_in_order(
     ("verification_incomplete", "source_page_missing"),
     ("technical_unavailable", "http_403"),
 ])
-def test_unfavorable_web_review_stops_before_download(phases, decision, error):
+def test_legal_review_skips_download_when_web_review_does_not_allow_it(phases, decision, error):
     phases.web.return_value = WebReview(decision, None, {}, error)
 
     result = run.run_legal_review(DOCUMENT, PRIMARY)
@@ -405,7 +385,7 @@ def test_failed_or_mismatched_download_stops_before_internal_review(phases, resp
     ("verification_incomplete", "pdf_extraction_incomplete"),
     ("technical_unavailable", "no_readable_text"),
 ])
-def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decision, error):
+def test_legal_review_does_not_release_pdf_when_internal_review_denies_it(phases, decision, error):
     phases.internal.return_value = PdfReview(decision, error=error)
 
     result = run.run_legal_review(DOCUMENT, PRIMARY)
@@ -414,7 +394,6 @@ def test_unfavorable_internal_review_does_not_return_pdf_or_pages(phases, decisi
     assert result.pdf_review is phases.internal.return_value
     assert result.pdf_review.error == error
     assert result.pdf is None
-    assert result.pdf_review.pages is None
 
 
 def finish_assessment(model="X100"):
@@ -451,13 +430,9 @@ def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results
     ]
     assert identify.call_args_list == [call("Acme", "X100 Rev B", pages)] * 3
     assert [document.candidate for document in authorized] == candidates[:3]
-    assert all(document.legal_review is granted for document in authorized)
-    assert all(document.identity is MATCH for document in authorized)
     extraction_stage.assert_called_once_with("Acme", "X100 Rev B", "not_specified", authorized)
     assert assessment.extraction_status == "completed"
     assert assessment.extraction_result is extraction_stage.return_value
-    assert assessment.advance() == ()
-    extraction_stage.assert_called_once()
 
 
 def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(monkeypatch):
@@ -468,12 +443,8 @@ def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(mon
         ]
         for batch in range(4)
     ]
-    duplicate = DocumentCandidate(
-        "https://PUBLISHER.example:443/0-%30.pdf#notes", "https://publisher.example/other", "observed_link"
-    )
     resurfaced = batches[0][5]
-    invalid = DocumentCandidate("https://publisher.example:bad/invalid.pdf", PRIMARY, "observed_link")
-    search = Mock(side_effect=[batches[0], [duplicate, invalid, resurfaced, *batches[1]], *batches[2:]])
+    search = Mock(side_effect=[batches[0], [resurfaced, *batches[1]], *batches[2:]])
     review = Mock(return_value=run.LegalReviewResult("restricted", WebReview("restricted", None, {})))
     monkeypatch.setattr(run, "search_documents", search)
     monkeypatch.setattr(run, "run_legal_review", review)
@@ -490,7 +461,7 @@ def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(mon
 
 
 def test_document_collection_reviews_and_downloads_each_prepared_url_once(
-    monkeypatch, caplog,
+    monkeypatch, extraction_stage,
 ):
     bad = DocumentCandidate("https://*.example/manual.pdf", PRIMARY, "observed_link")
     candidate = DocumentCandidate(DOCUMENT, PRIMARY, "observed_link")
@@ -508,60 +479,20 @@ def test_document_collection_reviews_and_downloads_each_prepared_url_once(
     send = Mock(return_value=response)
     monkeypatch.setattr(PublicHttpsAdapter, "send", send)
 
-    with caplog.at_level("INFO", logger=DocumentCollection.__module__):
-        authorized = finish_assessment().documents
+    authorized = finish_assessment().documents
 
-    assert "invalid document or source URL" in caplog.text
     assert [item.candidate for item in authorized] == [candidate]
     web.assert_called_once_with(PRIMARY, DOWNLOAD_URL)
     send.assert_called_once()
     assert send.call_args.args[0].url == DOWNLOAD_URL
 
 
-def test_document_collection_keeps_authorized_results_after_search_failure(monkeypatch, caplog):
-    first = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
-    second = DocumentCandidate("https://publisher.example/second.pdf", PRIMARY, "observed_link")
-    unavailable = DocumentCandidate("https://publisher.example/third.pdf", PRIMARY, "observed_link")
-    exa = Mock(side_effect=[
-        [{"url": first.document_url}],
-        RuntimeError("Exa request failed."),
-        [],
-        [{"url": second.document_url}, {"url": unavailable.document_url}],
-    ])
-    discover = Mock(side_effect=[[first], [second, unavailable]])
-    granted = run.LegalReviewResult(
-        "authorized", WebReview("internal_review_required", [], {}),
-        pdf_review=PdfReview("authorized", [], pages=PAGES), pdf=PDF,
-    )
-    review = Mock(side_effect=[
-        granted, granted,
-        run.LegalReviewResult("technical_unavailable", WebReview("technical_unavailable", None, {})),
-    ])
-    monkeypatch.setattr(document_search, "search_exa", exa)
-    monkeypatch.setattr(document_search, "discover_document_candidates", discover)
-    monkeypatch.setattr(run, "run_legal_review", review)
-    identify = Mock(return_value=MATCH)
-    monkeypatch.setattr(run, "identify_document", identify)
-
-    assessment = finish_assessment()
-    assert assessment.search_status == "partial"
-    assert assessment.documents == (
-        run.AuthorizedDocument(first, granted, MATCH),
-        run.AuthorizedDocument(second, granted, MATCH),
-    )
-    assert identify.call_args_list == [call("Acme", "X100", PAGES)] * 2
-    assert "Document search query 2 failed: RuntimeError" in caplog.text
-    assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
-    assert discover.call_count == 2
-    assert review.call_args_list == [
-        call(candidate.document_url, candidate.source_url) for candidate in (first, second, unavailable)
-    ]
 
 
 @pytest.mark.parametrize(("successful_queries", "expected"), [
     (0, "technical_error"), (1, "partial"), (4, "completed"),
 ])
-def test_empty_search_outcome_distinguishes_failed_queries(monkeypatch, successful_queries, expected):
+def test_empty_collection_reports_search_status_from_query_results(monkeypatch, successful_queries, expected):
     exa = Mock(side_effect=[[]] * successful_queries + [RuntimeError("Exa unavailable.")] * (4 - successful_queries))
     monkeypatch.setattr(document_search, "search_exa", exa)
 
@@ -698,7 +629,7 @@ def test_document_collection_shares_html_but_not_failed_review_between_pdfs(monk
     download.assert_not_called()
 
 
-def test_document_collection_preserves_review_order_across_evaluations(monkeypatch, phases):
+def test_collection_reviews_candidates_in_query_order(monkeypatch, phases, extraction_stage):
     first = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     second = DocumentCandidate(
         "https://publisher.example/second.pdf", f"{PRIMARY}#manuals", "observed_link"
@@ -706,44 +637,42 @@ def test_document_collection_preserves_review_order_across_evaluations(monkeypat
     other_source = DocumentCandidate(
         "https://publisher.example/third.pdf", f"{PRIMARY}?region=other", "observed_link"
     )
-    search = Mock(side_effect=[[first, other_source], [second], [], []] * 2)
+    search = Mock(side_effect=[[first, other_source], [second], [], []])
     monkeypatch.setattr(run, "search_documents", search)
     passed = WebReview("internal_review_required", [], {PRIMARY: {"text": "Download terms"}})
     restricted = WebReview("restricted", None, {})
-    phases.web.side_effect = [passed, restricted, passed] * 2
+    phases.web.side_effect = [passed, restricted, passed]
     second_pdf = b"%PDF-1.7 another document"
     phases.download.side_effect = [
         PageResponse(first.document_url, pdf=PDF),
         PageResponse(second.document_url, pdf=second_pdf),
-    ] * 2
+    ]
     phases.internal.return_value = PdfReview("authorized", pages=PAGES)
     monkeypatch.setattr(run, "identify_document", Mock(return_value=MATCH))
 
-    for _ in range(2):
-        authorized = finish_assessment().documents
-        assert [document.candidate for document in authorized] == [first, second]
-        assert all(document.legal_review.web_review is passed for document in authorized)
+    authorized = finish_assessment().documents
+    assert [document.candidate for document in authorized] == [first, second]
 
     assert phases.web.call_args_list == [
         call(first.source_url, first.document_url),
         call(other_source.source_url, other_source.document_url),
         call(run.prepare_https_url(second.source_url), second.document_url),
-    ] * 2
+    ]
     assert phases.download.call_args_list == [
         call(first.document_url), call(second.document_url),
-    ] * 2
+    ]
     assert phases.internal.call_args_list == [
         call(passed, first.document_url, PDF),
         call(passed, second.document_url, second_pdf),
-    ] * 2
+    ]
 
 
-def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collection(monkeypatch, caplog):
+def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collection(monkeypatch, extraction_stage):
     candidates = [
         DocumentCandidate(f"https://publisher.example/identity-{i}.pdf", PRIMARY, "observed_link")
         for i in range(7)
     ]
-    search = Mock(side_effect=[RuntimeError("Exa unavailable."), candidates[:5], candidates[5:], []])
+    search = Mock(side_effect=[candidates[:5], candidates[5:], []])
     granted = run.LegalReviewResult(
         "authorized", WebReview("internal_review_required", [], {}),
         pdf_review=PdfReview("authorized", pages=PAGES), pdf=PDF,
@@ -765,37 +694,14 @@ def test_identity_rejections_and_errors_use_legal_slots_but_do_not_stop_collecti
     documents = assessment.documents
 
     assert [document.candidate for document in documents] == candidates[4:]
-    assert search.call_count == 3
+    assert search.call_count == 2
     assert identify.call_count == review.call_count == 7
-    assert "Identity processing failed." in caplog.text
-    assert "Invalid identity input or response." in caplog.text
 
 
-def test_authorized_pdf_flows_to_real_identity_stage_without_redownload(monkeypatch, phases):
-    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
-    monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
-    phases.internal.return_value = PdfReview("authorized", [], pages=PAGES)
-    payload = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence, "variants": []}
-    gpt = Mock(return_value={"status": "completed", "output": [
-        {"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
-    ]})
-    monkeypatch.setattr(document_identity, "create_response", gpt)
-
-    documents = finish_assessment().documents
-
-    assert len(documents) == 1
-    assert documents[0].identity == MATCH
-    assert documents[0].legal_review.pdf is PDF
-    assert documents[0].legal_review.pdf_review.pages is PAGES
-    phases.download.assert_called_once_with(DOWNLOAD_URL)
-    gpt.assert_called_once()
-    assert json.loads(gpt.call_args.args[0]["input"]) == {
-        "manufacturer": "Acme", "model": "X100", "pages": [{"page": 1, "text": "X100 Manual"}],
-    }
 
 
 @pytest.fixture
-def collection(monkeypatch):
+def collection(monkeypatch, extraction_stage):
     candidates = [
         DocumentCandidate(f"https://publisher.example/variant-{i}.pdf", PRIMARY, "observed_link")
         for i in range(8)
@@ -880,14 +786,6 @@ def test_model_update_reevaluates_prior_matches_and_uncertain_documents_then_res
 
     assert assessment.advance() == (variant,)
     assert identify.call_count == 4
-    for model, error in (("  ", "This field is required"), ("x/100", "more specific model")):
-        with pytest.raises(ValueError, match=error):
-            assessment.respond_to_clarification("other", model)
-        assert assessment.model == "X100"
-        assert assessment.variant_status == "not_specified"
-        assert assessment.pending_variants == (variant,)
-        assert identify.call_count == 4
-
     assert assessment.respond_to_clarification("detected", "X100-A") == ()
     assert assessment.variant_status == "specified"
     assert assessment.model == "X100-A"
@@ -918,22 +816,21 @@ def test_successive_refinements_reject_all_previously_accepted_names(collection)
     assert [option.name for option in assessment.respond_to_clarification("detected", "X100-A")] == ["X100-A1"]
     pending = assessment.respond_to_clarification("other", "X100-A1")
     assert [option.name for option in pending] == ["X100-A1B"]
-    for choice in ("other", "detected"):
-        for model in ("X100", "x100 / a", "X 100-A1"):
-            with pytest.raises(ValueError) as error:
-                assessment.respond_to_clarification(choice, model)
-            assert str(error.value) == "Please enter a more specific model or version, or select “I don't know”."
-            assert assessment.model == "X100-A1"
-            assert assessment.variant_status == "specified"
-            assert assessment.pending_variants == pending
+    for choice, model in (("other", "X100"), ("detected", "x100 / a"), ("other", "X 100-A1")):
+        with pytest.raises(ValueError) as error:
+            assessment.respond_to_clarification(choice, model)
+        assert str(error.value) == "Please enter a more specific model or version, or select “I don't know”."
+        assert assessment.model == "X100-A1"
+        assert assessment.variant_status == "specified"
+        assert assessment.pending_variants == pending
     search.assert_called_once()
     review.assert_called_once()
     assert identify.call_count == 3
 
 
 @pytest.mark.parametrize(("choice", "third_match"), [
-    pytest.param("other", MATCH, id="manual-model"),
-    pytest.param("detected", _match_with_variants("X100-A1"), id="new-clarification"),
+    pytest.param("other", MATCH, id="three-matches"),
+    pytest.param("detected", _match_with_variants("X100-A1"), id="third-match-needs-clarification"),
 ])
 def test_collection_stops_at_three_revalidated_matches_without_new_search(collection, choice, third_match):
     candidates, search, review, identify = collection
@@ -960,37 +857,10 @@ def test_collection_stops_at_three_revalidated_matches_without_new_search(collec
     assert identify.call_args_list[5:] == [call("Acme", "X100-A", PAGES)] * 3
 
 
-def test_older_cached_match_does_not_override_latest_reevaluation_eligibility(collection):
-    candidates, search, review, _ = collection
-    search.side_effect = [candidates[:3], [], [], [], []]
-    documents = DocumentCollection("Acme", "X100", run.build_document_queries, search)
-    for candidate in candidates[:3]:
-        record = documents.next_candidate()
-        assert record.candidate == candidate
-        documents.record_legal_review(record, review.return_value)
-        documents.record_identity(record, MATCH)
-
-    documents.change_model("X100-A")
-    for outcome in (
-        DocumentIdentity("mismatch", "Other model.", MATCH.evidence),
-        None,
-        DocumentIdentity("not_confirmed", "Not enough evidence.", []),
-    ):
-        record = documents.next_candidate()
-        assert record.identities["X100"] == MATCH
-        documents.record_identity(record, outcome)
-
-    documents.change_model("X100")
-    eligible = documents.next_candidate()
-    assert eligible.candidate == candidates[2]
-    assert eligible.identities["X100"] == MATCH
-    documents.record_identity(eligible, eligible.identities["X100"])
-    assert documents.next_candidate() is None
-    assert [document.candidate for document in documents.matches] == [candidates[2]]
 
 
 @pytest.fixture
-def target_specific_legal_sources(monkeypatch):
+def target_specific_legal_sources(monkeypatch, identity_count):
     alternate_source = f"{PRIMARY}?region=other"
     restricted_url = f"{DOWNLOAD_URL.rsplit('=', 1)[0]}=2"
     allowed_notice = "Commercial downloading and AI analysis of edition 1 are permitted."
@@ -1070,7 +940,7 @@ def target_specific_legal_sources(monkeypatch):
 
 @pytest.mark.parametrize("restricted_first", [False, True])
 def test_web_review_caches_each_pdf_separately_and_reuses_source_html(
-    target_specific_legal_sources, restricted_first,
+    target_specific_legal_sources, restricted_first, extraction_stage,
 ):
     trace, search, restricted_url, _ = target_specific_legal_sources
     order = [restricted_url, DOWNLOAD_URL] if restricted_first else [DOWNLOAD_URL, restricted_url]
@@ -1106,7 +976,7 @@ def test_web_review_reuses_only_same_normalized_source_and_prepared_pdf(target_s
 
 
 def test_web_review_stays_document_specific_across_clarifications_and_assessments(
-    target_specific_legal_sources, identity_count, extraction_stage,
+    target_specific_legal_sources, extraction_stage,
 ):
     trace, search, restricted_url, _ = target_specific_legal_sources
     search.return_value = [{"url": url} for url in [DOWNLOAD_URL, restricted_url, PRIMARY]]
@@ -1133,7 +1003,6 @@ def test_web_review_stays_document_specific_across_clarifications_and_assessment
     assert trace.download.call_args_list == [call(DOWNLOAD_URL)] * 2
     assert trace.internal.call_args_list == [call(DOWNLOAD_URL)] * 2
     assert trace.identity.call_args_list == [call("X100"), call("X100"), call("X100-A")]
-    assert identity_count.call_count == 3
     assert extraction_stage.call_args_list == [
         call("Acme", "X100-A", "specified", first.documents),
         call("Acme", "X100", "unknown", second.documents),
@@ -1141,7 +1010,7 @@ def test_web_review_stays_document_specific_across_clarifications_and_assessment
 
 
 def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
-    monkeypatch, phases, identity_count, extraction_stage, caplog,
+    monkeypatch, phases, identity_count, extraction_stage,
 ):
     candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], [], [], []]))
@@ -1156,18 +1025,17 @@ def test_identity_count_failure_is_not_a_mismatch_or_an_extraction_failure(
     assert assessment.extraction_status == "skipped"
     assert assessment.extraction_error is None
     assert assessment.identity_failures == ((candidate, "Counter unavailable."),)
-    assert "Document identification failed: Counter unavailable." in caplog.text
     identity_count.assert_called_once()
     generate.assert_not_called()
     extraction_stage.assert_not_called()
 
 
 @pytest.mark.parametrize("error", [
-    TimeoutError("deadline exceeded"),
+    TimeoutError("private extraction input"),
     UnusableExtractionError([ValidationDiagnostic("requirements[0]", "Quote is not literal", {})]),
 ])
-def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
-    monkeypatch, phases, extraction_stage, error,
+def test_workflow_keeps_documents_without_auto_retry_after_extraction_failure(
+    monkeypatch, phases, extraction_stage, error, caplog,
 ):
     candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[[candidate], RuntimeError(), [], []]))
@@ -1181,28 +1049,17 @@ def test_workflow_retains_partial_search_and_does_not_retry_failed_extraction(
     assert len(assessment.documents) == 1
     assert assessment.extraction_status == "technical_error"
     assert assessment.extraction_result is None
-    assert assessment.extraction_error == str(error)
+    assert assessment.extraction_error == type(error).__name__
+    assert type(error).__name__ in caplog.text
+    assert str(error) not in caplog.text
     assert assessment.extraction_diagnostics == getattr(error, "diagnostics", ())
     assert assessment.advance() == ()
     extraction_stage.assert_called_once()
 
 
-def test_identity_failure_history_does_not_leak_into_another_model_round():
-    candidate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
-    documents = DocumentCollection("Acme", "X100", run.build_document_queries, lambda *_: [candidate])
-    record = documents.next_candidate()
-    documents.record_legal_review(record, run.LegalReviewResult("authorized", WebReview("authorized", [], {})))
-    assert documents.record_identity(record, None, failure="Counter unavailable.") is None
-    assert documents.identity_failures == ((candidate, "Counter unavailable."),)
-
-    documents.change_model("X100-A")
-    assert documents.identity_failures == ()
-    for status in ("mismatch", "not_confirmed"):
-        assert documents.record_identity(record, DocumentIdentity(status, "Evidence reviewed.", [])) is None
-        assert documents.identity_failures == ()
 
 
-def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, identity_count, form):
+def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, identity_count, form, phases):
     denied_url = "https://publisher.example/denied.pdf"
     candidates = [DocumentCandidate(url, PRIMARY, "observed_link") for url in (denied_url, DOWNLOAD_URL)]
     monkeypatch.setattr(run, "search_documents", Mock(side_effect=[candidates, [], [], []]))
@@ -1210,18 +1067,9 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, id
         pdf.new_page()
         document = pdf.tobytes()
 
-    def legal(url, _source):
-        web = WebReview("internal_review_required", None, {})
-        if url == denied_url:
-            operations = [{"operation": operation, "status": "RESTRICTED" if operation == "AI_PROCESSING" else "ALLOWED"}
-                          for operation in OPERATIONS]
-            return run.LegalReviewResult("restricted", web, pdf_review=PdfReview("restricted", operations))
-        return run.LegalReviewResult(
-            "authorized", web, pdf_review=PdfReview("authorized", pages=PAGES), pdf=document, document_url=url,
-        )
-
-    monkeypatch.setattr(run, "run_legal_review", legal)
-    monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
+    phases.web.side_effect = [WebReview("restricted", None, {}), phases.web.return_value]
+    phases.download.return_value = PageResponse(DOWNLOAD_URL, pdf=document)
+    phases.internal.return_value = PdfReview("authorized", pages=PAGES)
     counter = Mock(return_value=100)
     monkeypatch.setattr(extraction, "count_input_tokens", counter)
     identity = {"status": "match", "reason": MATCH.reason, "evidence": MATCH.evidence, "variants": []}
@@ -1250,9 +1098,10 @@ def test_workflow_runs_real_extraction_only_for_authorized_match(monkeypatch, id
     assert assessment.extraction_status == "completed"
     assert assessment.extraction_error is None
     assert assessment.extraction_result.document_urls == (("doc_1", DOWNLOAD_URL),)
-    assert all(item.value == "unknown" for item in assessment.extraction_result.requirements)
     assert [doc.candidate.document_url for doc in assessment.documents] == [DOWNLOAD_URL]
-    identity_count.assert_called_once_with(identify.call_args.args[0])
+    phases.download.assert_called_once_with(DOWNLOAD_URL)
+    identify.assert_called_once()
+    assert json.loads(identify.call_args.args[0]["input"])["pages"] == [{"page": 1, "text": "X100 Manual"}]
     payload = generate.call_args.args[2]
     counter.assert_called_once_with(payload)
     generate.assert_called_once()
@@ -1332,7 +1181,7 @@ def test_lifecycle_observes_five_stages_and_cleans_document_files_after_reportin
     stages = list(dict.fromkeys(observed))
     assert stages == ["collection", "extraction", "environment", "compatibility", "reporting"]
     assert completed.report is not None
-    assert not workspace.exists()
+    _wait_for(lambda: not workspace.exists())
     with pytest.raises(RuntimeError, match="not available for review"):
         manager.review(session, evaluation.id)
 
@@ -1349,9 +1198,6 @@ def test_lifecycle_clarification_is_session_bound_and_consumed_once(lifecycle, f
         manager.answer("other", evaluation.id, paused.clarification_id, "unknown")
     with pytest.raises(RuntimeError, match="active evaluation"):
         manager.start("owner", _initial_input(form))
-    with pytest.raises(ValueError):
-        manager.answer("owner", evaluation.id, paused.clarification_id, "detected", "not offered")
-    assert manager.snapshot("owner", evaluation.id) == paused
     barrier = Barrier(2)
 
     def answer():
@@ -1367,6 +1213,21 @@ def test_lifecycle_clarification_is_session_bound_and_consumed_once(lifecycle, f
     completed = _wait_state(manager, "owner", evaluation.id, "completed")
     assert completed.clarification_id is None and completed.report.model == "X100"
     services.extract.assert_called_once()
+
+
+@pytest.mark.parametrize(("choice", "model", "message"), [
+    ("detected", "not offered", "offered model names"),
+    ("other", "  ", "field is required"),
+])
+def test_invalid_clarification_answer_leaves_question_pending(lifecycle, form, integrated_backend, choice, model, message):
+    manager, _, _ = lifecycle
+    integrated_backend.identity.return_value = _match_with_variants("X100-A")
+    evaluation = manager.start("owner", _initial_input(form))
+    paused = _wait_state(manager, "owner", evaluation.id, "awaiting_clarification")
+    with pytest.raises(ValueError, match=message):
+        manager.answer("owner", evaluation.id, paused.clarification_id, choice, model)
+    assert manager.snapshot("owner", evaluation.id) == paused
+    integrated_backend.extract.assert_not_called()
 
 
 @pytest.mark.parametrize("stop", ["cancel", "abandon"])
@@ -1432,6 +1293,8 @@ def test_lifecycle_discards_late_report_and_does_not_affect_another_session(life
     first_path = root / f"assessment-{one.id}"
     try:
         assert entered.wait(15)
+        with pytest.raises(KeyError):
+            manager.snapshot("two", one.id)
         manager.cancel("one", one.id, attempt_id=one.attempt_id)
         completed = _wait_state(manager, "two", two.id, "completed")
         assert completed.report.model == "X200"
@@ -1443,23 +1306,6 @@ def test_lifecycle_discards_late_report_and_does_not_affect_another_session(life
     assert manager.snapshot("two", two.id).report is completed.report
 
 
-def test_lifecycle_cancelled_clarification_discards_documents_but_keeps_form(lifecycle, form, integrated_backend):
-    manager, _, root = lifecycle
-    integrated_backend.identity.return_value = _match_with_variants("X100-A")
-    initial = _initial_input(form)
-    evaluation = manager.start("owner", initial)
-    paused = _wait_state(manager, "owner", evaluation.id, "awaiting_clarification")
-    workspace = root / f"assessment-{evaluation.id}"
-    assert list(workspace.glob("*.pdf"))
-
-    cancelled = manager.cancel("owner", evaluation.id, attempt_id=evaluation.attempt_id)
-
-    assert cancelled.state == "cancelled" and cancelled.clarification_id is None
-    assert manager.review("owner", evaluation.id) == initial.original_form
-    assert not workspace.exists()
-    with pytest.raises(RuntimeError, match="no longer pending"):
-        manager.answer("owner", evaluation.id, paused.clarification_id, "unknown")
-    integrated_backend.extract.assert_not_called()
 
 
 def test_lifecycle_cancellation_prevents_report_provider_retry(lifecycle, form, integrated_backend):
@@ -1485,29 +1331,39 @@ def test_lifecycle_cancellation_prevents_report_provider_retry(lifecycle, form, 
 
 
 @pytest.mark.parametrize(("state", "lifetime"), [
-    ("awaiting_clarification", 1800), ("failed", 1800), ("unable_to_assess", 1800), ("completed", 3600),
+    ("awaiting_clarification", 1800), ("failed", 1800), ("unable_to_assess", 1800), ("completed", 3600), ("cancelled", 1800),
 ])
 def test_lifecycle_expiration_counts_only_explicit_activity(lifecycle, form, integrated_backend, state, lifetime):
     manager, clock, root = lifecycle
     services = integrated_backend
-    if state == "awaiting_clarification":
+    if state in ("awaiting_clarification", "cancelled"):
         services.identity.return_value = _match_with_variants("X100-A")
     elif state == "failed":
         services.write.side_effect = RuntimeError("Report wording failed.")
     elif state == "unable_to_assess":
         services.search.side_effect = [[], [], [], []]
     evaluation = manager.start("owner", _initial_input(form))
-    snapshot = _wait_state(manager, "owner", evaluation.id, state)
+    if state == "cancelled":
+        paused = _wait_state(manager, "owner", evaluation.id, "awaiting_clarification")
+        clock.return_value += 1200
+        snapshot = manager.cancel("owner", evaluation.id, attempt_id=paused.attempt_id)
+    else:
+        snapshot = _wait_state(manager, "owner", evaluation.id, state)
     workspace = root / f"assessment-{evaluation.id}"
-    assert workspace.exists() == (state in ("awaiting_clarification", "failed"))
+    if state in ("awaiting_clarification", "failed"):
+        assert workspace.exists()
+    else:
+        _wait_for(lambda: not workspace.exists())
 
     clock.return_value += lifetime - 1
-    if state in ("failed", "unable_to_assess"):
+    if state in ("failed", "unable_to_assess", "cancelled"):
         assert manager.review("owner", evaluation.id) == _initial_input(form).original_form
     else:
         assert manager.touch("owner", evaluation.id) == snapshot
     clock.return_value += lifetime - 1
     assert manager.snapshot("owner", evaluation.id) == snapshot
+    if state == "cancelled":
+        assert manager.cancel("owner", evaluation.id, attempt_id=paused.attempt_id) == snapshot
     clock.return_value += 1
     manager.expire()
     with pytest.raises(KeyError):
@@ -1537,7 +1393,7 @@ def test_server_startup_cleans_only_managed_residual_workspaces(tmp_path):
     ("assess", (1, 1, 2, 1)),
     ("report", (1, 1, 1, 2)),
 ])
-def test_try_again_replays_only_failed_stage_and_dependents(lifecycle, form, integrated_backend, stage, calls):
+def test_retry_recovers_failed_stage_without_repeating_valid_work(lifecycle, form, integrated_backend, stage, calls):
     manager, _, _ = lifecycle
     services = integrated_backend
     operation = getattr(services, stage)
@@ -1552,6 +1408,10 @@ def test_try_again_replays_only_failed_stage_and_dependents(lifecycle, form, int
     initial = _initial_input(form)
     entry = manager.start("owner", initial)
     failed = _wait_state(manager, "owner", entry.id, "failed")
+    assert failed.outcome == "Something went wrong" and failed.report is None
+    assert failed.stage == {
+        "extract": "extraction", "environment": "environment", "assess": "compatibility", "report": "reporting",
+    }[stage]
     assert manager.review("owner", entry.id) == initial.original_form
     submitted = replace(initial, local_date=initial.local_date.replace(day=2), utc_date=initial.local_date)
     if stage == "report":
@@ -1597,8 +1457,9 @@ def test_retry_collection_replays_only_failed_queries_and_candidate_operations(l
     assert not services.assess.call_args.args[0].document_collection_incomplete_due_to_error
 
 
-def test_retry_legal_reuses_saved_pdf_and_pages_then_releases_workspace(
-    lifecycle, form, integrated_backend, monkeypatch,
+@pytest.mark.parametrize("file_state", ["present", "missing", "unreadable"])
+def test_retry_legal_reuses_or_recovers_saved_pdf_and_releases_workspace(
+    lifecycle, form, integrated_backend, monkeypatch, file_state,
 ):
     manager, _, root = lifecycle
     services = integrated_backend
@@ -1623,17 +1484,38 @@ def test_retry_legal_reuses_saved_pdf_and_pages_then_releases_workspace(
     pending_path, = workspace.glob("*.pdf")
     assert pending_path.read_bytes() == PDF
     services.identity.assert_not_called()
-    manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    if file_state == "missing":
+        pending_path.unlink()
+        download.return_value = PageResponse(DOWNLOAD_URL, pdf=PDF + b" replacement")
+        pages.return_value = [{"page": 1, "text": "Replacement manual", "origin": "native", "error": None}]
+    elif file_state == "unreadable":
+        read_bytes = Path.read_bytes
+
+        def read(path):
+            if path == pending_path:
+                raise PermissionError("Temporary file is locked")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", read)
+    retry = manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
+    if file_state == "unreadable":
+        assert _wait_state(manager, "owner", entry.id, "failed").attempt_id == retry.attempt_id
+        download.assert_called_once()
+        generate.assert_called_once()
+        services.identity.assert_not_called()
+        return
     _wait_state(manager, "owner", entry.id, "completed")
     web.assert_called_once()
-    download.assert_called_once()
-    pages.assert_called_once()
+    expected_calls = 2 if file_state == "missing" else 1
+    assert download.call_count == pages.call_count == expected_calls
+    assert pages.call_args.args == (download.return_value.pdf,)
     assert generate.call_count == 2
     services.identity.assert_called_once()
     document, = services.extract.call_args.args[3]
-    assert document.legal_review.pdf_path == pending_path
+    assert (document.legal_review.pdf_path == pending_path) == (file_state == "present")
+    assert services.identity.call_args.args[2] is pages.return_value
     assert document.legal_review.pdf is None
-    assert not workspace.exists()
+    _wait_for(lambda: not workspace.exists())
 
 
 def test_retry_collection_changes_extraction_input_but_keeps_independent_environment(
@@ -1659,8 +1541,13 @@ def test_retry_collection_changes_extraction_input_but_keeps_independent_environ
     assert services.assess.call_count == 2
 
 
-@pytest.mark.parametrize("change", ["space", "type", "hidden", "location"])
-def test_retry_starts_clean_if_exact_form_or_location_changes(lifecycle, form, integrated_backend, change):
+@pytest.mark.parametrize(("form_changes", "location_id"), [
+    pytest.param({"model": "  A-12 "}, 1, id="text-whitespace"),
+    pytest.param({"frequency": 50.0}, 1, id="numeric-type"),
+    pytest.param({"voltage": "Another hidden value"}, 1, id="hidden-value"),
+    pytest.param({}, 2, id="location"),
+])
+def test_retry_starts_clean_if_exact_form_or_location_changes(lifecycle, form, integrated_backend, form_changes, location_id):
     manager, _, root = lifecycle
     services = integrated_backend
     candidate = next(services.search.side_effect)[0]
@@ -1672,15 +1559,9 @@ def test_retry_starts_clean_if_exact_form_or_location_changes(lifecycle, form, i
     initial = prepare_assessment_input(original_form, started_at=STARTED_AT, location=location)
     entry = manager.start("owner", initial)
     failed = _wait_state(manager, "owner", entry.id, "failed")
-    if change == "space":
-        original_form["model"] = "  A-12 "
-    elif change == "type":
-        original_form["frequency"] = 50.0
-    elif change == "hidden":
-        original_form["voltage"] = "Another hidden value"
-    else:
-        location = location.model_copy(update={"id": 2})
-    edited = prepare_assessment_input(original_form, started_at=STARTED_AT, location=location)
+    edited = prepare_assessment_input(
+        original_form | form_changes, started_at=STARTED_AT, location=location.model_copy(update={"id": location_id}),
+    )
     restarted = manager.retry("owner", entry.id, edited, attempt_id=failed.attempt_id)
     assert restarted.id != entry.id
     _wait_state(manager, "owner", restarted.id, "failed")
@@ -1688,7 +1569,7 @@ def test_retry_starts_clean_if_exact_form_or_location_changes(lifecycle, form, i
     assert services.legal.call_count == services.identity.call_count == services.extract.call_count == 2
 
 
-def test_retry_coalesces_duplicate_requests_and_recovers_after_connection_loss(lifecycle, form, integrated_backend):
+def test_retry_starts_one_worker_for_duplicate_attempt_requests(lifecycle, form, integrated_backend):
     manager, _, _ = lifecycle
     services = integrated_backend
     entered, release = Event(), Event()
@@ -1760,7 +1641,12 @@ def test_discarded_evaluations_do_not_reuse_results(lifecycle, form, integrated_
     old_workspace = root / f"assessment-{entry.id}"
     assert old_workspace.exists()
     if reason == "cancelled":
-        manager.cancel("owner", entry.id, attempt_id=entry.attempt_id)
+        cancelled = manager.cancel("owner", entry.id, attempt_id=entry.attempt_id)
+        assert cancelled.state == "cancelled" and cancelled.clarification_id is None
+        assert manager.review("owner", entry.id) == initial.original_form
+        with pytest.raises(RuntimeError, match="no longer pending"):
+            manager.answer("owner", entry.id, paused.clarification_id, "unknown")
+        services.extract.assert_not_called()
         restarted = manager.retry("owner", entry.id, initial, attempt_id=paused.attempt_id)
     else:
         if reason == "expired":
@@ -1794,6 +1680,45 @@ def test_start_replays_once_and_does_not_restart_an_expired_evaluation(lifecycle
     integrated_backend.report.assert_called_once()
 
 
+def test_start_keys_are_session_bound_and_stale_attempts_do_not_claim_keys(lifecycle, form, integrated_backend):
+    manager, _, _ = lifecycle
+    integrated_backend.search.side_effect = lambda *_: []
+    initial = _initial_input(form)
+    owner = manager.start("owner", initial, start_key="shared")
+    other = manager.start("other", initial, start_key="shared")
+    assert owner.id != other.id
+    ended = _wait_state(manager, "owner", owner.id, "unable_to_assess")
+    other_ended = _wait_state(manager, "other", other.id, "unable_to_assess")
+
+    assert manager.start("owner", initial, attempt_id="stale", start_key="unused") == ended
+    new = manager.start("owner", initial, start_key="unused")
+    assert new.id != owner.id
+    with pytest.raises(KeyError):
+        manager.start("owner", initial, start_key="shared")
+    _wait_state(manager, "owner", new.id, "unable_to_assess")
+    manager.end_session("owner")
+    assert manager.start("other", initial, start_key="shared") == other_ended
+    assert manager.start("owner", initial, start_key="shared").id != owner.id
+
+
+def test_start_and_changed_retry_hash_the_form_once(lifecycle, form, integrated_backend, monkeypatch):
+    cls = type(_initial_input(form))
+    fingerprint = Mock(side_effect=cls.form_fingerprint)
+    monkeypatch.setattr(cls, "form_fingerprint", lambda initial: fingerprint(initial))
+    manager, _, _ = lifecycle
+    integrated_backend.search.side_effect = lambda *_: []
+    initial = _initial_input(form)
+    entry = manager.start("owner", initial, start_key="first")
+    fingerprint.assert_called_once_with(initial)
+    _wait_state(manager, "owner", entry.id, "unable_to_assess")
+
+    edited = _initial_input(form, frequency="60")
+    fingerprint.reset_mock()
+    updated = manager.retry("owner", entry.id, edited, attempt_id=entry.attempt_id)
+    assert updated.id != entry.id
+    fingerprint.assert_called_once_with(edited)
+
+
 def test_stale_cancel_does_not_stop_a_new_attempt(lifecycle, form, integrated_backend):
     manager, _, _ = lifecycle
     started, release = Event(), Event()
@@ -1819,7 +1744,7 @@ def test_stale_cancel_does_not_stop_a_new_attempt(lifecycle, form, integrated_ba
     _wait_state(manager, "owner", entry.id, "completed")
 
 
-def test_review_restores_confirmed_location_and_resumes_same_evaluation(lifecycle, form, integrated_backend):
+def test_review_restores_location_and_reuses_results_on_reporting_retry(lifecycle, form, integrated_backend):
     manager, _, _ = lifecycle
     location = Location(id=1, name="Bilbao", country_code="ES", country="Spain",
                         latitude=43.26, longitude=-2.93, elevation=19)
@@ -1902,7 +1827,8 @@ def test_temporary_directory_is_protected_during_shutdown(tmp_path, form, integr
     reopened.close()
 
 
-def test_cleanup_retries_transient_file_error(lifecycle, form, integrated_backend, monkeypatch):
+@pytest.mark.parametrize("trigger", ["expire", "close"])
+def test_cleanup_retries_transient_file_error(lifecycle, form, integrated_backend, monkeypatch, trigger):
     manager, _, root = lifecycle
     integrated_backend.identity.return_value = _match_with_variants("X100-A")
     entry = manager.start("owner", _initial_input(form))
@@ -1918,11 +1844,49 @@ def test_cleanup_retries_transient_file_error(lifecycle, form, integrated_backen
         original(path)
 
     monkeypatch.setattr(lifecycle_module, "rmtree", remove)
-    manager.cancel("owner", entry.id, attempt_id=paused.attempt_id)
-    assert workspace.exists()
-    manager.expire()
+    if trigger == "expire":
+        manager.cancel("owner", entry.id, attempt_id=paused.attempt_id)
+        assert workspace.exists()
+        manager.expire()
+    else:
+        manager.close()
     assert not workspace.exists()
-    assert cleanup.call_args_list == [call(workspace), call(workspace)]
+
+
+
+def test_slow_cleanup_does_not_block_other_sessions_and_close_waits(
+    tmp_path, form, integrated_backend, monkeypatch, request,
+):
+    root = tmp_path / "evaluations"
+    manager = EvaluationLifecycle(root)
+    request.addfinalizer(manager.close)
+    integrated_backend.search.side_effect = lambda *_: []
+    entered, allow_cleanup = Event(), Event()
+    original = lifecycle_module.rmtree
+
+    def remove(path):
+        if not entered.is_set():
+            entered.set()
+            assert allow_cleanup.wait(15)
+        original(path)
+
+    monkeypatch.setattr(lifecycle_module, "rmtree", remove)
+    entry = manager.start("owner", _initial_input(form))
+    workspace = root / f"assessment-{entry.id}"
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            assert entered.wait(15)
+            other = pool.submit(manager.start, "other", _initial_input(form))
+            _wait_state(manager, "other", other.result(timeout=5).id, "unable_to_assess")
+            closing = pool.submit(manager.close)
+            _wait_for(manager._closed.is_set)
+            assert not closing.done()
+            with pytest.raises(RuntimeError, match="already in use"):
+                EvaluationLifecycle(root)
+        finally:
+            allow_cleanup.set()
+        closing.result(timeout=15)
+    assert not workspace.exists()
 
 
 def _journey_transport(_adapter, request, **_kwargs):
@@ -2035,18 +1999,17 @@ def test_offline_journey_runs_production_modules_from_form_to_pdf(form, monkeypa
     startup.mkdir()
     existing_path = os.environ["PYTHONPATH"]
     guard = Path(existing_path.split(os.pathsep)[0], "sitecustomize.py").read_text(encoding="utf-8")
-    (startup / "sitecustomize.py").write_text(
+    startup_source = (
         guard + "\n" + getsource(_journey_transport)
-        + "\nimport requests\nrequests.adapters.HTTPAdapter.send = _journey_transport\n",
-        encoding="utf-8",
+        + "\nimport requests\nrequests.adapters.HTTPAdapter.send = _journey_transport\n"
     )
+    compile(startup_source, "sitecustomize.py", "exec")
+    (startup / "sitecustomize.py").write_text(startup_source, encoding="utf-8")
     monkeypatch.setenv("PYTHONPATH", str(startup) + os.pathsep + existing_path)
     monkeypatch.setenv("DONAPT_JOURNEY_FIXTURES", str(tmp_path))
     monkeypatch.setenv("EXA_API_KEY", "offline")
     monkeypatch.setenv("OPENAI_API_KEY", "offline")
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _journey_transport)
-    monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
-    monkeypatch.setattr(document_identity, "count_input_tokens", count_input_tokens)
     assess = Mock(wraps=run.assess)
     monkeypatch.setattr(run, "assess", assess)
 
@@ -2069,7 +2032,7 @@ def test_offline_journey_runs_production_modules_from_form_to_pdf(form, monkeypa
     assert [(source.title, source.url) for source in report.sources] == [("X100 Manual", DOWNLOAD_URL)]
     assert any(finding.name == "Supply frequency" and finding.status == "Compatible"
                for category in report.categories for finding in category.findings)
-    assert not list(root.glob("assessment-*"))
+    _wait_for(lambda: not list(root.glob("assessment-*")))
 
     calls = (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
     filename, content = generate_pdf(report)

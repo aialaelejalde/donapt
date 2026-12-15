@@ -92,7 +92,6 @@ class AssessmentWorkflow:
         self._extraction_documents: tuple[AuthorizedDocument, ...] = ()
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
-        self._offered: dict[str, set[str]] = {}
         self._web_cache = {}
         self._search_results: dict[tuple[str, str], list[str]] = {}
         self._legal_cache: dict[tuple[str, str], WebReview] = {}
@@ -123,7 +122,7 @@ class AssessmentWorkflow:
         return tuple(self._variants.values())
 
     def advance(self) -> tuple[DocumentVariant, ...]:
-        """Advance until clarification is required or extraction reaches an outcome."""
+        """Run until a model clarification is needed or the current run ends."""
         if self.pending_variants or self.complete:
             return self.pending_variants
         if not self.collection_complete:
@@ -163,7 +162,6 @@ class AssessmentWorkflow:
     def _collect(self) -> None:
         """Continue the current model round until collection finishes or needs a reply."""
         self._enter_stage("collection")
-        current = model_comparison_key(self.model)
         with (
             cache_web_requests(self._web_cache, cache_binary=self._workspace is None),
             _cache_web_reviews(self._legal_cache),
@@ -181,10 +179,8 @@ class AssessmentWorkflow:
                         self._variants.setdefault(key, (document, variant))
                 if self.variant_status == "unknown":
                     continue
-                offered = self._offered.setdefault(current, set())
-                if self._variants.keys() - offered:
+                if self._variants:
                     self.pending_variants = self.variants
-                    offered.update(self._variants)
                     return
         if self._collection.target_reached or not self._collection.failed_queries:
             self.search_status = "completed"
@@ -215,11 +211,11 @@ class AssessmentWorkflow:
                     self.manufacturer, self.model, self.variant_status, self.documents,
                 )
         except (ValueError, RuntimeError, OSError) as error:
-            self.extraction_error = str(error)
+            self.extraction_error = type(error).__name__
             if isinstance(error, UnusableExtractionError):
                 self.extraction_diagnostics = error.diagnostics
             self.extraction_status = "technical_error"
-            _LOGGER.warning("Technical extraction failed: %s", error)
+            _LOGGER.warning("Technical extraction failed: %s", self.extraction_error)
         else:
             self.extraction_status = "completed" if self.extraction_result is not None else "skipped"
             if self.extraction_result is not None:
@@ -389,6 +385,8 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
             else:
                 try:
                     download = PageResponse(document_url, pdf=record.pending_pdf_path.read_bytes())
+                except FileNotFoundError:
+                    _clear_candidate_pdf(record)
                 except OSError:
                     _clear_candidate_pdf(record)
                     raise
