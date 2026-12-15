@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from math import isfinite
+from pathlib import Path
 import logging
 import re
 from time import monotonic
@@ -61,7 +62,7 @@ class PreparedRetrieval:
     document_urls: tuple[tuple[str, str], ...] = ()
 
     def payload(self) -> list[dict]:
-        """Build the document portion of the request used for token counting."""
+        """Build the document data for token counting and extraction."""
         return _payload(self.documents)
 
 
@@ -107,6 +108,11 @@ def prepare_retrieval(
 
     failed = {doc.identifier for doc in original if doc.identifier not in lexical and doc.identifier not in semantic}
     if len(failed) == len(original):
+        if full != original:
+            tokens = _count(original, count_tokens)
+            if tokens <= max_tokens:
+                diagnostics.append("Using full original text without reconstructed tables")
+                return _prepared(original, original, tokens, diagnostics, document_urls)
         raise RetrievalError("Both retrieval methods failed and the full collection exceeds the budget; "
                              "retrieval coverage is unavailable")
 
@@ -169,7 +175,7 @@ def _with_tables(
     try:
         enriched, notices = temporary_process.run_timed(
             _reconstruct_tables, TECHNICAL_TABLE_TIMEOUT, original,
-            tuple(document.legal_review.read_pdf() for document in documents),
+            tuple(document.legal_review.pdf_path or document.legal_review.pdf for document in documents),
         )
     except TimeoutError:
         diagnostics.append(f"Native table reconstruction timed out after {TECHNICAL_TABLE_TIMEOUT} s; using original text")
@@ -181,14 +187,17 @@ def _with_tables(
     return enriched
 
 
-def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[bytes | None, ...]):
+def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[Path | bytes | None, ...]):
     """Reconstruct tables without changing the original page text."""
     diagnostics: list[str] = []
     enriched = []
     for doc, data in zip(original, pdfs, strict=True):
         pages = list(doc.pages)
         try:
-            with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            pdf = pymupdf.open(data, filetype="pdf") if isinstance(data, Path) else (
+                pymupdf.open(stream=data, filetype="pdf")
+            )
+            with pdf:
                 if pdf.page_count != len(pages):
                     raise RetrievalError(f"PDF page records do not match {doc.identifier}")
                 for index, page in enumerate(doc.pages):
@@ -265,6 +274,14 @@ def _fit_pages(
         chosen = subset(0)
         tokens = _count(chosen, count_tokens)
     if tokens > max_tokens:
+        if any(page.tables for doc in chosen for page in doc.pages):
+            without_tables = tuple(
+                _Document(doc.identifier, tuple(_Page(page.number, page.text) for page in doc.pages))
+                for doc in chosen
+            )
+            tokens = _count(without_tables, count_tokens)
+            if tokens <= max_tokens:
+                return without_tables, tokens
         message = "Required covers or fallback document text exceed the input budget"
         if without_coverage:
             message += f"; retrieval coverage unavailable for {', '.join(without_coverage)}"

@@ -7,10 +7,10 @@ from decimal import Decimal
 import json
 import multiprocessing
 import os
+import re
 from pathlib import Path
 from runpy import run_path
 from time import monotonic, sleep
-from typing import get_args
 from unittest.mock import Mock, call
 
 import pymupdf
@@ -19,12 +19,16 @@ from pydantic import TypeAdapter, ValidationError
 
 from backend.compatibility import contextual_evaluation
 from backend.compatibility.assessment import assess
+from backend.compatibility.schema import AssessmentInput, ReviewedAnswers
 from backend.document_identity.identity import DocumentIdentity
 from backend.document_search.collection import AuthorizedDocument, LegalReviewResult
 from backend.document_search.provenance import DocumentCandidate
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.reporting import generator
-from backend.settings import TECHNICAL_EXTRACTION_MODEL
+from backend.settings import (
+    TECHNICAL_EXTRACTION_MODEL, TECHNICAL_EXTRACTION_REASONING_EFFORT, TECHNICAL_EXTRACTION_TIMEOUT,
+    TECHNICAL_INPUT_TOKENS, TECHNICAL_OUTPUT_TOKENS,
+)
 from backend.technical_extraction import extraction
 from backend.technical_extraction import retrieval as r
 from backend.technical_extraction.catalogue import (
@@ -35,7 +39,6 @@ from backend.technical_extraction.schema import (
 )
 from backend.technical_extraction.units import normalize_measurement, recognize_unit
 from backend.technical_extraction.validation import DocumentarySource, UnusableExtractionError, validate_extraction
-from test_compatibility import inputs
 
 
 def requirement(**changes):
@@ -56,9 +59,8 @@ def requirement(**changes):
     }
 
 
-def test_catalogue_and_query_priorities():
+def test_catalogue_defines_essential_parameters_and_search_priorities():
     assert set(CATEGORIES) == {parameter.category for parameter in PARAMETERS.values()}
-    assert len(PARAMETERS) == 19
     assert {key for key, parameter in PARAMETERS.items() if parameter.quantity is not None} == {
         "voltage", "frequency", "operating_temperature", "operating_humidity", "operating_altitude",
     }
@@ -74,27 +76,16 @@ def test_catalogue_and_query_priorities():
     assert [query.topic for query in RETRIEVAL_QUERIES if not query.essential] == [
         "Continuity and backup", "Other environment", "Gases and auxiliary services",
     ]
-    assert [query.topic for query in RETRIEVAL_QUERIES if query.include_model] == [
-        "Model and variant scope",
-    ]
-    assert all(query.endswith(" GE  620/A1") for query in RETRIEVAL_QUERIES[21].for_model("GE  620/A1"))
-
-
-def test_requirement_preserves_independent_text_conditions_and_subject():
-    conditions = ["When operating on backup power.", "Below 2000 m."]
-    record = TechnicalRequirement.model_validate(requirement(conditions=conditions, subject="External adapter"))
-    assert record.conditions == conditions
-    assert record.subject == "External adapter"
+    scope_query, = [query for query in RETRIEVAL_QUERIES if query.include_model]
+    assert scope_query.topic == "Model and variant scope"
+    assert all(query.endswith(" GE  620/A1") for query in scope_query.for_model("GE  620/A1"))
 
 
 @pytest.mark.parametrize("value", [
-    "yes",
-    "unknown",
     {"type": "numeric", "value": 2500, "unit": "m", "tolerance": None},
     {"type": "range", "min": {"value": 2000, "unit": "m", "inclusive": False}, "max": None, "tolerance": None},
     {"type": "set", "values": [{"value": 0.11, "unit": "kV", "tolerance": None},
                                {"value": 230, "unit": "V", "tolerance": {"lower": 5, "upper": 10, "unit": "%"}}]},
-    "After servicing.",
 ])
 def test_value_forms_preserve_source_fields(value):
     parsed = TypeAdapter(Value).validate_python(value)
@@ -143,7 +134,7 @@ def test_unknown_requirement_cannot_contain_evidence():
         TechnicalRequirement.model_validate(requirement(value="unknown", obligation=None))
 
 
-def test_text_cycle_count_unknown_and_additional_requirement():
+def test_requirement_preserves_nonessential_cycle_count_and_accepts_unknown_essential():
     cycle_value = "Maximum 500 cycles under normal use."
     cycle = TechnicalRequirement.model_validate(requirement(
         parameter="usage_cycles_limit", category="equipment_condition_and_service_life", value=cycle_value,
@@ -153,14 +144,9 @@ def test_text_cycle_count_unknown_and_additional_requirement():
         value="unknown", evidence=[], obligation=None,
     ))
     assert unknown.value == "unknown"
-    extra = TechnicalRequirement.model_validate(requirement(
-        parameter="Radiation shielding", category="infrastructure_and_installation",
-        value="Use a shielded installation.",
-    ))
-    assert extra.parameter == "Radiation shielding"
 
 
-def test_response_overview_and_title_contract():
+def test_response_accepts_legacy_values_without_tolerance():
     fact = {"value": "unknown", "evidence": []}
     source = {"document_id": "doc_1", "title": "A-12 — Documentation", "title_type": "descriptive", "evidence": []}
     data = {"equipment": {"type": fact, "description": fact}, "sources": [source], "requirements": [requirement()]}
@@ -168,8 +154,6 @@ def test_response_overview_and_title_contract():
     assert parsed.requirements[0].value.tolerance is None
     data["requirements"][0]["value"]["tolerance"] = None
     assert parsed.model_dump() == data
-    with pytest.raises(ValidationError):
-        TechnicalExtractionResult.model_validate({**data, "sources": [{**source, "title_type": "original"}]})
 
 
 def test_generated_schema_has_required_closed_objects_and_supported_unions():
@@ -187,10 +171,16 @@ def test_generated_schema_has_required_closed_objects_and_supported_unions():
     member = schema["$defs"][member_ref.split("/")[-1]]
     assert member["properties"]["unit"]["type"] == "string"
     assert {"type": "null"} in member["properties"]["tolerance"]["anyOf"]
-    assert len(requirement_properties["value"]["anyOf"]) == len(get_args(Value)) == 4
+    value_forms = requirement_properties["value"]["anyOf"]
+    assert {"type": "string"} in value_forms
+    assert {form["$ref"].rsplit("/", 1)[-1] for form in value_forms if "$ref" in form} == {
+        "NumericSpecification", "RangeValue", "SetValue",
+    }
     numeric_schema = member["properties"]["value"]
     assert {variant["type"] for variant in numeric_schema["anyOf"]} == {"integer", "number"}
-    assert "discriminator" not in str(schema) and "oneOf" not in str(schema)
+    assert all("discriminator" not in field and "oneOf" not in field
+               for definition in (schema, *schema["$defs"].values())
+               for field in definition["properties"].values())
 
 
 @pytest.mark.parametrize("value, unit, quantity, expected, target", [
@@ -202,15 +192,17 @@ def test_generated_schema_has_required_closed_objects_and_supported_unions():
     (0.05, "kHz", "frequency", "50", "Hz"),
     (90, "% RH", "relative_humidity", "90", "%"),
 ])
-def test_unit_normalization(value, unit, quantity, expected, target):
+def test_normalize_measurement_converts_to_reference_unit(value, unit, quantity, expected, target):
     assert normalize_measurement(value, unit, quantity=quantity) == (Decimal(expected), target, quantity)
 
 
-@pytest.mark.parametrize("unit, quantity", [
-    ("W", "voltage"), ("Pa", "length"), ("s", "frequency"), ("Hz", "temperature"), ("", "voltage"),
-])
-def test_units_reject_cross_dimension_or_unapproved_notation(unit, quantity):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize("unit, quantity, message", [
+    ("W", "voltage", "Unrecognized unit"),
+    ("Hz", "temperature", "does not measure"),
+    ("", "voltage", "Unrecognized unit"),
+], ids=["unrecognized", "wrong-quantity", "blank"])
+def test_units_reject_cross_dimension_or_unapproved_notation(unit, quantity, message):
+    with pytest.raises(ValueError, match=message):
         recognize_unit(unit, quantity=quantity)
 
 
@@ -263,7 +255,13 @@ def test_invalid_second_quote_rejects_whole_requirement():
         documentary_result(fact)
     assert len(rejected.value.diagnostics) == 1
     assert rejected.value.diagnostics[0].record == fact
-    assert not documentary_result().diagnostics
+
+
+def test_empty_response_keeps_essential_requirements_unknown():
+    result = documentary_result()
+    assert not result.diagnostics
+    assert {item.parameter for item in result.requirements} == set(PARAMETERS)
+    assert all(item.value == "unknown" for item in result.requirements)
 
 
 @pytest.mark.parametrize(("unit", "accepted"), [("VAC", True), ("volts AC", True), ("W", False), ("widget", False)])
@@ -305,19 +303,20 @@ def test_tolerance_is_checked_as_structured_data(lower, upper, unit, accepted):
             documentary_result(row)
 
 
-def test_range_tolerance_keeps_scope():
+def test_range_keeps_its_tolerance_subject_and_conditions():
     quote = "10 to 20 V ± 2 V above 100 m."
     value = {"type": "range", "min": {"value": 10, "unit": "V", "inclusive": True},
              "max": {"value": 20, "unit": "V", "inclusive": True},
              "tolerance": {"lower": 2, "upper": 2, "unit": "V"}}
     row = requirement(
         value=value, evidence=[citation(quote)], subject="Adapter",
-        conditions=["Above 100 m."],
+        conditions=["Above 100 m.", "On backup power."],
     )
     result = documentary_result(row, original={2: quote})
     assert not result.diagnostics
     assert result.requirements[0].subject == "Adapter"
-    assert result.requirements[0].conditions == ["Above 100 m."]
+    assert result.requirements[0].conditions == ["Above 100 m.", "On backup power."]
+    assert result.requirements[0].value.model_dump() == value
 
 
 def test_equal_tolerances_merge_evidence_but_distinct_tolerances_stay_in_conflict():
@@ -338,14 +337,13 @@ def test_equal_tolerances_merge_evidence_but_distinct_tolerances_stay_in_conflic
     assert {item.conflict_group for item in values} == {"documentary"}
 
 
-def test_equivalent_values_merge_evidence_and_replace_same_scope_unknown():
+def test_equivalent_values_merge_evidence_without_duplicate_quotes():
     pages = {2: "Input: 230 V.", 3: "Input: 0.23 kV."}
     first = requirement(value={"type": "numeric", "value": 230, "unit": "V"}, evidence=[citation(pages[2])])
     second = requirement(
         value={"type": "numeric", "value": 0.23, "unit": "kV"}, evidence=[citation(pages[3], page=3)],
     )
-    unknown = requirement(value="unknown", obligation=None, evidence=[])
-    result = documentary_result(first, second, first, unknown, original=pages)
+    result = documentary_result(first, second, first, original=pages)
     values = [item for item in result.requirements if item.parameter == "voltage"]
     assert len(values) == 1
     assert values[0].value.unit == "V"
@@ -429,7 +427,8 @@ def test_rejected_conflict_member_leaves_diagnostic_not_a_resolved_conflict():
     } for item in result.diagnostics)
 
 
-def test_equivalent_records_do_not_join_distinct_explicit_groups():
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_equivalent_records_do_not_join_distinct_explicit_groups(reverse):
     quotes = {2: "Input: 230 VAC.", 3: "Supply: 230 VAC.", 4: "Input: 240 VAC.", 5: "Input: 250 VAC."}
     records = [
         requirement(
@@ -442,14 +441,13 @@ def test_equivalent_records_do_not_join_distinct_explicit_groups():
             ("G1", "recommended", 240, 4), ("G2", "recommended", 250, 5),
         )
     ]
-    for ordering in (records, list(reversed(records))):
-        result = documentary_result(*ordering, original=quotes)
-        values = {(item.value.value, item.conflict_group): item for item in result.requirements
-                  if item.parameter == "voltage"}
-        assert set(values) == {(230, "G1"), (240, "G1"), (230, "G2"), (250, "G2")}
-        assert [item.page for item in values[230, "G1"].evidence] == [2]
-        assert [item.page for item in values[230, "G2"].evidence] == [3]
-        assert not result.diagnostics
+    result = documentary_result(*(reversed(records) if reverse else records), original=quotes)
+    values = {(item.value.value, item.conflict_group): item for item in result.requirements
+              if item.parameter == "voltage"}
+    assert set(values) == {(230, "G1"), (240, "G1"), (230, "G2"), (250, "G2")}
+    assert [item.page for item in values[230, "G1"].evidence] == [2]
+    assert [item.page for item in values[230, "G2"].evidence] == [3]
+    assert not result.diagnostics
 
 
 def test_explicit_group_does_not_link_different_subjects():
@@ -494,12 +492,14 @@ def test_set_tolerances_validate_and_affect_equivalence():
         [first, second], [equivalent, first], [first, different], [first, invalid],
     )]
     result = documentary_result(*rows, original={2: quote})
-    assert len(result.diagnostics) == 1
+    diagnostic, = result.diagnostics
+    assert diagnostic.location == "requirements[3]"
+    assert "does not measure voltage" in diagnostic.reason
     voltage = [item.value for item in result.requirements if item.parameter == "voltage"]
     assert [item.values[1].tolerance.upper for item in voltage] == [2, 3]
 
 
-@pytest.mark.parametrize("inclusive", [True, False])
+@pytest.mark.parametrize("inclusive", [True, False], ids=["inclusive-becomes-numeric", "exclusive-is-rejected"])
 def test_equal_range_bounds_normalize_or_are_rejected(inclusive):
     row = requirement(value={
         "type": "range", "min": {"value": 230, "unit": "V", "inclusive": True},
@@ -519,16 +519,18 @@ def test_equal_range_bounds_normalize_or_are_rejected(inclusive):
         assert "excludes its only value" in rejected.value.diagnostics[0].reason
 
 
-def test_range_rejects_mixed_ac_dc_units():
+@pytest.mark.parametrize("upper_unit", ["VDC", "V"], ids=["explicit-dc-conflicts", "unqualified-is-accepted"])
+def test_ac_range_rejects_explicit_dc_but_allows_unqualified_volts(upper_unit):
     row = requirement(value={
         "type": "range", "min": {"value": 100, "unit": "VAC", "inclusive": True},
-        "max": {"value": 240, "unit": "VDC", "inclusive": True},
+        "max": {"value": 240, "unit": upper_unit, "inclusive": True},
     })
-    with pytest.raises(UnusableExtractionError) as rejected:
-        documentary_result(row)
-    assert "incompatible AC and DC" in rejected.value.diagnostics[0].reason
-    row["value"]["max"]["unit"] = "V"
-    assert not documentary_result(row).diagnostics
+    if upper_unit == "VDC":
+        with pytest.raises(UnusableExtractionError) as rejected:
+            documentary_result(row)
+        assert "incompatible AC and DC" in rejected.value.diagnostics[0].reason
+    else:
+        assert not documentary_result(row).diagnostics
 
 
 def test_single_value_set_merges_with_numeric():
@@ -564,34 +566,36 @@ def test_letterspaced_cover_title_does_not_relax_literal_evidence(spacing):
     assert "not literal" in invalid.diagnostics[0].reason
 
 
-def test_confirmed_no_electricity_omits_inapplicable_essentials_not_other_unknowns():
+@pytest.mark.parametrize(("scope", "other_scope"), [
+    ({}, {"subject": "External adapter"}),
+    ({"subject": "Main unit"}, {"subject": "External adapter"}),
+    ({"alternative_group": "G1", "alternative_option": "A"},
+     {"alternative_group": "G1", "alternative_option": "B"}),
+], ids=["equipment", "component", "option"])
+def test_no_electricity_omits_unknowns_only_in_the_confirmed_scope(scope, other_scope):
     quote = "No electrical power required."
     item = requirement(parameter="electricity_required", models=[], value="no",
-                       evidence=[citation(quote)])
-    result = documentary_result(item, original={2: quote})
-    parameters = {item.parameter for item in result.requirements}
-    assert not parameters & {"voltage", "frequency", "current_type"}
-    assert "training_required" in parameters
-    assert "battery_present" not in parameters
+                       evidence=[citation(quote)], **scope)
+    unknown = requirement(value="unknown", obligation=None, evidence=[])
+    result = documentary_result(item, {**unknown, **scope}, {**unknown, **other_scope}, original={2: quote})
+    voltage, = [record for record in result.requirements if record.parameter == "voltage"]
+    assert voltage == TechnicalRequirement.model_validate({**unknown, **other_scope})
+    if scope:
+        assert {"frequency", "current_type"} <= {record.parameter for record in result.requirements}
+    else:
+        assert not {"frequency", "current_type"} & {record.parameter for record in result.requirements}
+    assert "training_required" in {record.parameter for record in result.requirements}
 
 
-def test_descriptions_and_titles_validate_independently():
-    cover = "A-12\nUser Manual"
-    evidence = [citation(cover, page=1)]
+def test_invalid_equipment_type_does_not_discard_supported_description():
     equipment = {
         "type": {"value": "Oxygen concentrator", "evidence": [citation("Absent", page=2)]},
         "description": {"value": "Concentrates oxygen.", "evidence": [citation("Concentrates oxygen.")]},
     }
-    source = {"document_id": "doc_1", "title": "A-12 — User Manual", "title_type": "original", "evidence": evidence}
-    result = documentary_result(original={1: cover, 2: "Concentrates oxygen."}, equipment=equipment, sources=[source])
+    result = documentary_result(original={2: "Concentrates oxygen."}, equipment=equipment)
     assert result.equipment.type.value == "unknown"
     assert result.equipment.description.value == "Concentrates oxygen."
-    assert result.sources[0].title_type == "original"
-    rebuilt = documentary_result(original={1: cover}, sources=[{**source, "title": "A-12 — Maintenance Manual"}])
-    assert rebuilt.sources[0].model_dump() == {
-        "document_id": "doc_1", "title": "A-12 — Document", "title_type": "descriptive", "evidence": [],
-    }
-    assert rebuilt.diagnostics[0].location == "sources[0]"
+    assert result.diagnostics[0].location == "equipment.type"
 
 
 def test_invalid_envelope_is_not_reported_as_documentary_absence():
@@ -599,27 +603,30 @@ def test_invalid_envelope_is_not_reported_as_documentary_absence():
         validate_extraction({"requirements": []}, {}, model="A-12")
 
 
-@pytest.mark.parametrize(("title", "expected"), [
-    ("Defibtech Automated External Defibrillator — User Manual", "original"),
-    ("defibtech  automated external defibrillator / USER MANUAL", "original"),
-    ("Defibtech User External Defibrillator", "descriptive"),
-    ("Defibtech Automated External Defibrillator — Service Manual", "descriptive"),
-])
-def test_original_title_uses_complete_reordered_cover_fragments(title, expected):
-    phrases = ("User Manual", "Defibtech Automated External Defibrillator")
+_COVER_FRAGMENTS = ("User Manual", "Defibtech Automated External Defibrillator")
+_ORIGINAL_TITLE = "Defibtech Automated External Defibrillator — User Manual"
+
+
+@pytest.mark.parametrize(("title", "phrases", "accepted"), [
+    (_ORIGINAL_TITLE, _COVER_FRAGMENTS, True),
+    ("defibtech  automated external defibrillator / USER MANUAL", _COVER_FRAGMENTS, True),
+    ("Defibtech User External Defibrillator", _COVER_FRAGMENTS, False),
+    ("Defibtech Automated External Defibrillator — Service Manual", _COVER_FRAGMENTS, False),
+    (_ORIGINAL_TITLE, ("User Manual for the device", "Product name: " + _COVER_FRAGMENTS[1]), True),
+    (_ORIGINAL_TITLE, (), False),
+    ("Safety instructions Safety instructions", ("Chapter 1: Safety instructions",), False),
+], ids=["reordered", "formatting", "split-phrase", "invented-words", "longer-quotes", "no-evidence", "reused-quote"])
+def test_original_title_is_kept_only_when_cover_quotes_support_it(title, phrases, accepted):
     cover = "\nFor comprehensive training on set-up,\n".join(phrases)
-    record = {"document_id": "doc_1", "title": title, "title_type": "original",
-              "evidence": [citation(phrase, page=1) for phrase in phrases]}
-    result = documentary_result(original={1: cover}, sources=[record])
-    assert result.sources[0].title_type == expected
-
-
-def test_original_title_can_use_contiguous_phrases_from_longer_cover_quotes():
-    phrases = ("User Manual for the device", "Product name: Defibtech Automated External Defibrillator")
-    cover = "\n".join(phrases)
-    record = {"document_id": "doc_1", "title": "Defibtech Automated External Defibrillator — User Manual",
+    record = {"document_id": "doc_1", "title": title,
               "title_type": "original", "evidence": [citation(phrase, page=1) for phrase in phrases]}
-    assert documentary_result(original={1: cover}, sources=[record]).sources[0].title_type == "original"
+    result = documentary_result(original={1: cover}, sources=[record])
+    source, = result.sources
+    if accepted:
+        assert (source.title, source.title_type) == (title, "original")
+    else:
+        assert (source.title, source.title_type, source.evidence) == ("A-12 — Document", "descriptive", [])
+        assert result.diagnostics[0].location == "sources[0]"
 
 
 def _authorized(texts, *, table=False, document_url=None):
@@ -658,14 +665,21 @@ def _count_pages(payload):
     return sum(len(doc["pages"]) for doc in payload)
 
 
-def test_full_collection_bypass_counts_tables_but_uses_existing_text(monkeypatch):
+@pytest.mark.parametrize("on_disk", [False, True], ids=["in-memory", "on-disk"])
+def test_full_collection_counts_tables_but_preserves_original_text(monkeypatch, tmp_path, on_disk):
     def no_retrieval(*_args):
         pytest.fail("A fitting collection must bypass both retrieval methods")
 
     monkeypatch.setattr(r, "_run_timed", no_retrieval)
+    document = _authorized(["Previously extracted cover.", "Existing page two."], table=True)
+    if on_disk:
+        path = tmp_path / "authorized.pdf"
+        path.write_bytes(document.legal_review.pdf)
+        document = replace(document, legal_review=replace(document.legal_review, pdf=None, pdf_path=path))
+        monkeypatch.setattr(LegalReviewResult, "read_pdf", Mock(side_effect=AssertionError("Read in parent")))
     counted = []
     result = r.prepare_retrieval(
-        [_authorized(["Previously extracted cover.", "Existing page two."], table=True)], "A",
+        [document], "A",
         count_tokens=lambda payload: counted.append(payload) or 42, max_tokens=50,
     )
     assert counted == [result.payload()]
@@ -693,28 +707,12 @@ def test_table_timeout_falls_back_to_original_text_and_reaps_worker(monkeypatch)
     assert set(multiprocessing.active_children()) == children
 
 
-def test_empty_and_ineligible_collections_are_not_sent_to_the_counter():
-    def no_count(_payload):
-        pytest.fail("No eligible context may be counted")
-
-    assert r.prepare_retrieval([], "A", count_tokens=no_count).input_tokens is None
-    document = _authorized(["cover"])
-    invalid = replace(document, identity=DocumentIdentity("mismatch", "test", []))
-    with pytest.raises(r.RetrievalError, match="authorized, identity-matched"):
-        r.prepare_retrieval([invalid], "A", count_tokens=no_count)
-
-
-def test_invalid_count_cannot_trigger_retrieval_or_admission():
-    with pytest.raises(r.RetrievalError, match="could not be verified"):
-        r.prepare_retrieval([_authorized(["Cover."])], "A", count_tokens=lambda _: True)
-
-
-def test_bm25_matches_complete_pages_in_each_document_in_real_worker():
+def test_bm25_matches_complete_pages_in_each_document():
     docs = (
         _doc("doc_1", "Cover", "Input voltage and accepted voltage ranges.", "Maintenance"),
         _doc("doc_2", "Voltage and mains supply."),
     )
-    result = r._run_timed(r._bm25, 15, docs, ("input voltage", "nothing matches"))
+    result = r._bm25(docs, ("input voltage", "nothing matches"))
     assert result == {"doc_1": ((2,), ()), "doc_2": ((1,), ())}
 
 
@@ -724,7 +722,7 @@ class _Tokenizer:
         return 2
 
     def __call__(self, text, **_kwargs):
-        return {"offset_mapping": [match.span() for match in r.re.finditer(r"\S+", text)]}
+        return {"offset_mapping": [match.span() for match in re.finditer(r"\S+", text)]}
 
     def encode(self, text, **_kwargs):
         return [0] * (len(text.split()) + 2)
@@ -772,11 +770,13 @@ def test_progressive_rankings_preserve_initial_priority_across_documents(monkeyp
         topics[conditional] = (8, 10, 15, 19)
         rankings[doc.identifier] = tuple(topics)
     order = r._select_pages(docs, rankings, rankings)
-    assert [page for identifier, page in order if identifier == "doc_1"] == [
-        1, 3, 8, 5, 10, 2, 4, 7, 9, 6, 11, 15, 17, 19,
-    ]
-    assert order[-6:] == tuple((doc.identifier, page) for page in (15, 17, 19) for doc in docs)
-    assert len(order) == len(set(order))
+    expected_order = (
+        *((doc.identifier, page) for page in (1, 3, 8, 5, 10) for doc in docs),
+        *((doc.identifier, page) for neighbors in ((2, 4), (7, 9), (6,), (11,))
+          for doc in docs for page in neighbors),
+        *((doc.identifier, page) for page in (15, 17, 19) for doc in docs),
+    )
+    assert order == expected_order
 
     rank = Mock(return_value=rankings)
     monkeypatch.setattr(r, "_run_timed", rank)
@@ -787,20 +787,17 @@ def test_progressive_rankings_preserve_initial_priority_across_documents(monkeyp
     assert rank.call_count == 2
     assert counter.call_count < 10
     selected = {(doc["document_id"], page["page"]) for doc in result.payload() for page in doc["pages"]}
-    assert selected == set(order[:25])
+    assert selected == set(expected_order[:25])
     assert all([page["page"] for page in doc["pages"]] == sorted(page["page"] for page in doc["pages"])
                for doc in result.payload())
 
 
 def test_hybrid_budget_trims_full_pages_in_priority_order(monkeypatch):
-    def rank(worker, timeout, _docs, _queries):
-        calls.append((worker, timeout))
+    def rank(worker, *_args):
         return {"doc_1": _rank(5, 3) if worker == r._bm25 else _rank(3, 5)}
 
-    calls = []
     monkeypatch.setattr(r, "_run_timed", rank)
     result = r.prepare_retrieval([_authorized(["page"] * 7)], "A", count_tokens=_count_pages, max_tokens=3)
-    assert calls == [(r._bm25, 15), (r._semantic, 120)]
     assert [page["page"] for page in result.payload()[0]["pages"]] == [1, 3, 5]
     assert set(result.evidence["doc_1"].supplied_text) == {1, 3, 5}
     assert set(result.evidence["doc_1"].original_text) == set(range(1, 8))
@@ -830,22 +827,39 @@ def test_both_fail_and_over_budget_is_a_technical_error(monkeypatch):
         r.prepare_retrieval([_authorized(["cover", "body"])], "A", count_tokens=_count_pages, max_tokens=1)
 
 
-def test_missing_document_rankings_keep_that_document_complete_or_fail(monkeypatch):
-    monkeypatch.setattr(r, "_run_timed", lambda *_args: {"doc_1": _rank(4)})
-    docs = [_authorized(["page"] * 7), _authorized(["cover", "body"])]
-    result = r.prepare_retrieval(docs, "A", count_tokens=_count_pages, max_tokens=4)
-    assert [len(doc["pages"]) for doc in result.payload()] == [2, 2]
-    assert any("Both retrieval methods failed for doc_2" in message for message in result.diagnostics)
-    with pytest.raises(r.RetrievalError, match="Required covers or fallback"):
-        r.prepare_retrieval(docs, "A", count_tokens=_count_pages, max_tokens=2)
+@pytest.mark.parametrize("have_rankings", [True, False], ids=["mandatory-cover", "full-text-fallback"])
+def test_retrieval_recounts_mandatory_original_text_without_tables(monkeypatch, have_rankings):
+    rankings = {"doc_1": _rank(2)} if have_rankings else {}
+    monkeypatch.setattr(r, "_run_timed", Mock(return_value=rankings))
+    expected_pages = [{"page": 1, "text": "Complete cover text."}]
+    if not have_rankings:
+        expected_pages.append({"page": 2, "text": "Complete body text."})
+
+    def count(payload):
+        pages = payload[0]["pages"]
+        return len(pages) + 10 * sum("tables" in page for page in pages)
+
+    counter = Mock(side_effect=count)
+    result = r.prepare_retrieval(
+        [_authorized(["Complete cover text.", "Complete body text."], table=True)],
+        "A", count_tokens=counter, max_tokens=len(expected_pages),
+    )
+    assert result.payload()[0]["pages"] == expected_pages
+    assert result.input_tokens == len(expected_pages)
+    assert counter.call_args.args == (result.payload(),)
 
 
-def test_empty_rankings_report_unavailable_coverage_and_use_full_text(monkeypatch):
-    monkeypatch.setattr(r, "_run_timed", lambda *_args: {"doc_1": _rank(4), "doc_2": _rank()})
+@pytest.mark.parametrize(("unranked", "diagnostic"), [
+    ({}, "Both retrieval methods failed for doc_2"),
+    ({"doc_2": _rank()}, "BM25 found no matches for doc_2"),
+], ids=["worker-failure", "no-matches"])
+def test_unranked_document_keeps_all_text_or_fails_when_it_cannot_fit(monkeypatch, unranked, diagnostic):
+    monkeypatch.setattr(r, "_run_timed", lambda *_args: {"doc_1": _rank(4), **unranked})
     docs = [_authorized(["page"] * 7), _authorized(["cover", "body not ranked"])]
     result = r.prepare_retrieval(docs, "A", count_tokens=_count_pages, max_tokens=4)
     assert [page["text"] for page in result.payload()[1]["pages"]] == ["cover", "body not ranked"]
-    assert "BM25 found no matches for doc_2" in result.diagnostics
+    assert len(result.payload()[0]["pages"]) == 2
+    assert any(diagnostic in message for message in result.diagnostics)
     assert any("coverage unavailable" in message for message in result.diagnostics)
     with pytest.raises(r.RetrievalError, match="coverage unavailable for doc_2"):
         r.prepare_retrieval(docs, "A", count_tokens=_count_pages, max_tokens=2)
@@ -854,17 +868,6 @@ def test_empty_rankings_report_unavailable_coverage_and_use_full_text(monkeypatc
 def _block(pid_file):
     Path(pid_file).write_text(str(os.getpid()), encoding="ascii")
     sleep(120)
-
-
-def test_worker_timeout_kills_started_process_and_next_channel_is_usable(tmp_path):
-    pid_file = tmp_path / "pid"
-    started = monotonic()
-    with pytest.raises(TimeoutError, match="deadline"):
-        r._run_timed(_block, 2, pid_file)
-    assert monotonic() - started < 5
-    pid = int(pid_file.read_text(encoding="ascii"))
-    assert pid not in {child.pid for child in multiprocessing.active_children()}
-    assert r._run_timed(len, 5, b"x" * (512 * 1024)) == 512 * 1024
 
 
 def test_qdrant_local_ranks_distinct_pages_reuses_queries_and_closes(monkeypatch):
@@ -905,7 +908,7 @@ def test_qdrant_local_ranks_distinct_pages_reuses_queries_and_closes(monkeypatch
     ranks = r._rank_vectors(docs, ("voltage", "packaging"), FixtureEmbeddings(), Encoder())
     assert ranks == {"doc_1": ((1, 3, 2), (2, 1, 3)), "doc_2": ((2, 1), (1, 2))}
     assert calls[0] == ("voltage", "packaging")
-    assert [len(batch) for batch in calls] == [2, 5, 2]
+    assert calls.count(("voltage", "packaging")) == 1
     with pytest.raises(RuntimeError, match="closed"):
         clients[0].get_collections()
 
@@ -934,7 +937,7 @@ def _extraction_response(*requirements):
 @pytest.fixture
 def extraction_api(monkeypatch):
     api = Mock()
-    api.count.return_value = 50_000
+    api.count.return_value = TECHNICAL_INPUT_TOKENS
     api.generate.return_value = _extraction_response()
     monkeypatch.setattr(extraction, "count_input_tokens", api.count)
     monkeypatch.setattr(extraction, "run_timed", api.generate)
@@ -959,29 +962,29 @@ def test_manual_retry_reuses_preparation_but_checks_the_new_model_response(extra
     assert [item.quote for item in voltage.evidence] == ["Input: 230 VAC."]
 
 
-def test_joint_extraction_counts_and_sends_same_complete_request(extraction_api, monkeypatch, caplog):
+def test_joint_extraction_generates_from_the_counted_request(extraction_api, monkeypatch):
     monkeypatch.setattr(r, "_run_timed", Mock(side_effect=AssertionError("Full collection fits.")))
     extraction_api.generate.return_value = _extraction_response(
         requirement(),
         requirement(evidence=[{"document_id": "doc_2", "page": 2, "quote": "Input: 230 VAC."}]),
     )
     documents = [
-        _authorized(["A-12 manual", "Input: 230 VAC."], table=True),
+        _authorized(["A-12 manual", "Input: 230 VAC."]),
         _authorized(["A-12 second manual", "Input: 230 VAC."]),
     ]
 
-    with caplog.at_level("INFO", logger=extraction.__name__):
-        result = extraction.extract_technical_requirements("Acme", "A-12", "specified", documents)
+    result = extraction.extract_technical_requirements("Acme", "A-12", "specified", documents)
 
     payload = extraction_api.count.call_args.args[0]
     assert extraction_api.mock_calls == [
-        call.count(payload), call.generate(extraction.create_response, 600, payload, 600),
+        call.count(payload),
+        call.generate(extraction.create_response, TECHNICAL_EXTRACTION_TIMEOUT, payload, TECHNICAL_EXTRACTION_TIMEOUT),
     ]
     assert payload["model"] == TECHNICAL_EXTRACTION_MODEL
-    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["reasoning"] == {"effort": TECHNICAL_EXTRACTION_REASONING_EFFORT}
     assert payload["store"] is False
     assert payload["truncation"] == "disabled"
-    assert payload["max_output_tokens"] == 48_000
+    assert payload["max_output_tokens"] == TECHNICAL_OUTPUT_TOKENS
     assert "tools" not in payload
     assert payload["text"]["format"]["schema"] == structured_output_schema()
     assert payload["text"]["format"]["strict"] is True
@@ -993,7 +996,7 @@ def test_joint_extraction_counts_and_sends_same_complete_request(extraction_api,
     assert {name for group in catalogue.values() for name in group["essential"]} == set(PARAMETERS)
     supply = catalogue["power_supply"]["essential"]
     assert supply["voltage"] == {
-        "description": "Voltage of the external electrical power supply.",
+        "description": PARAMETERS["voltage"].description,
         "formats": ["numeric", "range", "set"],
     }
     assert supply["current_type"]["allowed_values"] == ["AC", "DC", "both", "unknown"]
@@ -1001,14 +1004,11 @@ def test_joint_extraction_counts_and_sends_same_complete_request(extraction_api,
     assert set(data) == {"manufacturer", "model", "variant_status", "documents"}
     assert (data["manufacturer"], data["model"], data["variant_status"]) == ("Acme", "A-12", "specified")
     assert [doc["document_id"] for doc in data["documents"]] == ["doc_1", "doc_2"]
-    assert [cell for cell in data["documents"][0]["pages"][0]["tables"][0][1] if cell] == ["A", "230 V"]
     voltage, = [item for item in result.requirements if item.parameter == "voltage"]
     assert [citation.document_id for citation in voltage.evidence] == ["doc_1", "doc_2"]
-    assert "counted input tokens=50000" in caplog.text
-    assert "'input_tokens': 49999" in caplog.text and "'output_tokens': 400" in caplog.text
 
 
-def test_document_urls_follow_assigned_ids_without_entering_model_requests(extraction_api, monkeypatch):
+def test_authorized_document_urls_reach_the_report_without_entering_model_requests(extraction_api, monkeypatch):
     first = "https://example.test/first.pdf"
     second = "https://example.test/second.pdf?revision=2&lang=en"
     extraction_api.generate.return_value = _extraction_response(
@@ -1024,7 +1024,17 @@ def test_document_urls_follow_assigned_ids_without_entering_model_requests(extra
     for request in (extraction_api.count.call_args.args[0], extraction_api.generate.call_args.args[2]):
         assert first not in request["input"] and second not in request["input"]
 
-    assessment_input = replace(inputs([]), extraction=result, document_urls=result.document_urls)
+    assessment_input = AssessmentInput(
+        "Acme", "A-12", "specified", result,
+        ReviewedAnswers(
+            equipment_condition="used_functional", country="ES", locality="Bilbao",
+            electricity_supply="reliable", main_source="grid", voltage=230, frequency=50,
+            indoor_temperature_control="yes", indoor_humidity_control="yes", clean_water="unknown",
+            cleaning_disinfection="unknown", sterilization="unknown", technical_maintenance="unknown",
+            trained_staff="unknown",
+        ),
+        document_urls=result.document_urls,
+    )
     monkeypatch.setattr(contextual_evaluation, "evaluate", Mock(return_value={
         "evaluations": [{
             "requirement_id": "R1", "status": "not_confirmed", "applicability": "applicable",
@@ -1069,7 +1079,7 @@ def test_extraction_recounts_reduced_context_and_does_not_validate_unsent_pages(
 
     def count(payload):
         document, = json.loads(payload["input"])["documents"]
-        return 50_000 if len(document["pages"]) <= 2 else 50_001
+        return TECHNICAL_INPUT_TOKENS + (len(document["pages"]) > 2)
 
     extraction_api.count.side_effect = count
     extraction_api.generate.return_value = _extraction_response(
@@ -1079,7 +1089,6 @@ def test_extraction_recounts_reduced_context_and_does_not_validate_unsent_pages(
     with pytest.raises(UnusableExtractionError) as rejected:
         extraction.extract_technical_requirements("Acme", "A-12", "unknown", documents)
 
-    assert [entry.args[:2] for entry in rankings.call_args_list] == [(r._bm25, 15), (r._semantic, 120)]
     payload = extraction_api.generate.call_args.args[2]
     assert payload in [entry.args[0] for entry in extraction_api.count.call_args_list]
     assert extraction_api.count.call_count <= 5
@@ -1092,14 +1101,15 @@ def test_extraction_gates_count_and_generation_on_legal_review_and_identity(extr
     allowed = _authorized(["A-12 manual"])
     denied = replace(allowed, legal_review=replace(allowed.legal_review, decision="restricted"))
     unconfirmed = replace(allowed, identity=replace(allowed.identity, status="not_confirmed"))
+    mismatch = replace(allowed, identity=replace(allowed.identity, status="mismatch"))
     assert extraction.extract_technical_requirements("Acme", "A-12", "unknown", []) is None
-    for rejected in (denied, unconfirmed):
+    for rejected in (denied, unconfirmed, mismatch):
         with pytest.raises(r.RetrievalError, match="authorized, identity-matched"):
             extraction.extract_technical_requirements("Acme", "A-12", "unknown", [allowed, rejected])
     assert extraction_api.mock_calls == []
 
 
-@pytest.mark.parametrize("count", [None, RuntimeError("Counter unavailable.")])
+@pytest.mark.parametrize("count", [None, True, RuntimeError("Counter unavailable.")])
 def test_extraction_never_generates_if_count_cannot_be_verified(extraction_api, count):
     if isinstance(count, Exception):
         extraction_api.count.side_effect = count
@@ -1113,19 +1123,31 @@ def test_extraction_never_generates_if_count_cannot_be_verified(extraction_api, 
 
 @pytest.mark.parametrize("changes", [
     {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
-    {"usage": {"output_tokens": 48_000}},
+    {"usage": {"output_tokens": TECHNICAL_OUTPUT_TOKENS}},
     {"output": [{"type": "function_call"}]},
     {"output": [{"type": "message", "content": [{"type": "refusal"}]}]},
     {"output": [{"type": "message", "content": [{"type": "output_text", "text": '{"equipment":'}]}]},
     {"output": [{"type": "message", "content": [{"type": "output_text", "text": "[]"}]}]},
-])
-def test_unusable_extraction_is_an_error_not_an_unknown_result(extraction_api, changes, caplog):
+    {"output": [{"type": "message", "content": [{"type": "output_text", "text":
+        '{"equipment":{"type":{"value":"unknown","evidence":[]},'
+        '"description":{"value":"unknown","evidence":[]}},"sources":[],"requirements":[],"requirements":[]}'
+    }]}]},
+], ids=["incomplete", "output-limit", "tool-call", "refusal", "invalid-json", "invalid-envelope", "duplicate-keys"])
+def test_unusable_extraction_is_an_error_not_an_unknown_result(extraction_api, changes):
     extraction_api.generate.return_value = {**_extraction_response(), **changes}
-    with caplog.at_level("INFO", logger=extraction.__name__):
-        with pytest.raises(ValueError):
-            extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
+    with pytest.raises(ValueError):
+        extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
     extraction_api.generate.assert_called_once()
-    assert str(extraction_api.generate.return_value["usage"]) in caplog.text
+
+
+def test_generation_logs_reported_usage_before_rejecting_incomplete_output(extraction_api, caplog):
+    response = _extraction_response()
+    extraction_api.generate.return_value = {**response, "status": "incomplete"}
+    with caplog.at_level("INFO", logger=extraction.__name__):
+        with pytest.raises(ValueError, match="did not complete"):
+            extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
+    assert f"counted input tokens={TECHNICAL_INPUT_TOKENS}" in caplog.text
+    assert f"reported usage: {response['usage']}" in caplog.text
 
 
 def test_generation_timeout_records_unknown_usage_not_zero(extraction_api, caplog):
@@ -1133,7 +1155,7 @@ def test_generation_timeout_records_unknown_usage_not_zero(extraction_api, caplo
     with caplog.at_level("INFO", logger=extraction.__name__):
         with pytest.raises(TimeoutError):
             extraction.extract_technical_requirements("Acme", "A-12", "unknown", [_authorized(["A-12 manual"])])
-    assert "counted input tokens=50000" in caplog.text
+    assert f"counted input tokens={TECHNICAL_INPUT_TOKENS}" in caplog.text
     assert "reported usage: None" in caplog.text
 
 

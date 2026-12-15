@@ -88,6 +88,7 @@ class NumericBound(NumericValue):
 
 
 class Tolerance(_Record):
+    """Store the allowed variation of a value in its original unit."""
 
     lower: NonnegativeNumber
     upper: NonnegativeNumber
@@ -194,7 +195,7 @@ class TechnicalRequirement(_Record):
 
 
 class TechnicalExtractionResult(_Record):
-    """Represent the technical extraction response from GPT."""
+    """Define the extraction response before evidence validation."""
 
     equipment: EquipmentOverview
     sources: list[DocumentSource]

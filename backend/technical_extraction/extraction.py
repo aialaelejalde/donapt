@@ -101,18 +101,28 @@ def extract_technical_requirements(
     for diagnostic in prepared.diagnostics:
         _LOGGER.warning("Technical retrieval: %s", diagnostic)
 
+    output = _generate_output(request(prepared.payload()), prepared.input_tokens)
+    started = monotonic()
+    result = None
+    try:
+        result = validate_extraction(read_output_json(output, reject_duplicate_keys=True), prepared.evidence, model=model)
+    finally:
+        _LOGGER.info("Technical validation took %.3f s; diagnostics=%s",
+                     monotonic() - started, len(result.diagnostics) if result is not None else None)
+    return replace(result, retrieval_diagnostics=prepared.diagnostics, document_urls=prepared.document_urls)
+
+
+def _generate_output(payload: dict, input_tokens: int) -> list[dict]:
+    """Return completed generation output without tool calls."""
     started = monotonic()
     response = None
     try:
-        response = run_timed(
-            create_response, TECHNICAL_EXTRACTION_TIMEOUT, request(prepared.payload()), TECHNICAL_EXTRACTION_TIMEOUT,
-        )
+        response = run_timed(create_response, TECHNICAL_EXTRACTION_TIMEOUT, payload, TECHNICAL_EXTRACTION_TIMEOUT)
     finally:
         _LOGGER.info("Technical generation took %.3f s; counted input tokens=%d",
-                     monotonic() - started, prepared.input_tokens)
+                     monotonic() - started, input_tokens)
         if response is None:
             _LOGGER.info("Technical generation reported usage: %s", None)
-
     reported = response.get("usage")
     usage = {
         key: reported[key] for key in ("input_tokens", "output_tokens")
@@ -124,14 +134,7 @@ def extract_technical_requirements(
     output = completed_output(response)
     if any(item["type"] == "function_call" for item in output):
         raise ValueError("Technical extraction does not allow tool calls.")
-    started = monotonic()
-    result = None
-    try:
-        result = validate_extraction(read_output_json(output), prepared.evidence, model=model)
-    finally:
-        _LOGGER.info("Technical validation took %.3f s; diagnostics=%s",
-                     monotonic() - started, len(result.diagnostics) if result is not None else None)
-    return replace(result, retrieval_diagnostics=prepared.diagnostics, document_urls=prepared.document_urls)
+    return output
 
 
 def _instructions() -> str:

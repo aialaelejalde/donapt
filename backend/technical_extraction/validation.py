@@ -5,10 +5,10 @@ validated technical extraction result.
 
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import cache
+from functools import cache, lru_cache, partial
 import re
 
 from pydantic import ValidationError
@@ -26,11 +26,7 @@ from backend.technical_extraction.units import (
 
 @dataclass(frozen=True)
 class DocumentarySource:
-    """Store the original PDF text and the text fragments sent to GPT.
-
-    Page numbers start at 1. Supplied fragments are kept separate
-    and exclude supplementary table representations.
-    """
+    """Store the original page text and the content sent for extraction."""
 
     original_text: Mapping[int, str]
     supplied_text: Mapping[int, Sequence[str]]
@@ -92,6 +88,9 @@ def validate_extraction(
     incomplete: set[tuple[str, str]] = set()
     options: dict[str, set[str]] = defaultdict(set)
     reported_conflicts: dict[str, list[dict]] = defaultdict(list)
+    check_evidence = partial(_check_evidence, documents=documents, literal=cache(_literal))
+    normalize = lru_cache(maxsize=None, typed=True)(normalize_measurement)
+    value_key = partial(_value_key, normalize=normalize)
     validated_count = 0
     for index, raw in enumerate(response["requirements"]):
         option = _raw_option(raw)
@@ -104,20 +103,16 @@ def validate_extraction(
         requirement = None
         try:
             requirement = TechnicalRequirement.model_validate(raw)
-            _check_evidence(requirement.evidence, documents)
+            check_evidence(requirement.evidence)
             definition = PARAMETERS.get(requirement.parameter)
-            requirement.value = _validate_value(requirement.value, definition.quantity if definition else None)
+            quantity = definition.quantity if definition else None
+            requirement.value = _validate_value(requirement.value, quantity, normalize)
         except (ValueError, ArithmeticError) as error:
             diagnostics.append(ValidationDiagnostic(f"requirements[{index}]", _reason(error), raw))
             if option:
                 incomplete.add(option)
-            elif requirement is not None and requirement.applicability == "applicable":
-                definition = PARAMETERS.get(requirement.parameter)
-                if definition is not None:
-                    accepted.append(requirement.model_copy(update={
-                        "value": "unknown", "obligation": None,
-                        "conflict_group": None, "evidence": [],
-                    }))
+            elif (unknown := _unknown_after_rejection(requirement)) is not None:
+                accepted.append(unknown)
         else:
             accepted.append(requirement)
             validated_count += 1
@@ -126,21 +121,23 @@ def validate_extraction(
         if len(members) == 1:
             incomplete.update((group, member) for member in members)
 
-    requirements = _consolidate(_validate_conflicts(accepted, reported_conflicts, diagnostics))
+    requirements = _consolidate(
+        _validate_conflicts(accepted, reported_conflicts, diagnostics, value_key), value_key,
+    )
+    requirements = _complete_essentials(requirements)
     for requirement in requirements:
         group, option = requirement.alternative_group, requirement.alternative_option
         if group is not None and option is not None and (
             requirement.applicability == "uncertain" or requirement.value == "unknown"
         ):
             incomplete.add((group, option))
-    requirements = _complete_essentials(requirements)
     equipment = EquipmentOverview(
-        type=_validate_description(response["equipment"]["type"], "equipment.type", documents, diagnostics),
+        type=_validate_description(response["equipment"]["type"], "equipment.type", check_evidence, diagnostics),
         description=_validate_description(
-            response["equipment"]["description"], "equipment.description", documents, diagnostics,
+            response["equipment"]["description"], "equipment.description", check_evidence, diagnostics,
         ),
     )
-    sources = _validate_sources(response["sources"], documents, model, diagnostics)
+    sources = _validate_sources(response["sources"], documents, model, diagnostics, check_evidence)
     if response["requirements"] and not validated_count:
         raise UnusableExtractionError(diagnostics)
     return ValidatedExtraction(equipment, sources, tuple(requirements), frozenset(incomplete), tuple(diagnostics))
@@ -153,6 +150,15 @@ def _reason(error: ValueError | ArithmeticError) -> str:
             for entry in error.errors(include_url=False, include_context=False, include_input=False)
         )
     return str(error)
+
+
+def _unknown_after_rejection(requirement: TechnicalRequirement | None) -> TechnicalRequirement | None:
+    """Keep the known scope of a rejected essential requirement."""
+    if requirement is None or requirement.applicability != "applicable" or requirement.parameter not in PARAMETERS:
+        return None
+    return requirement.model_copy(update={
+        "value": "unknown", "obligation": None, "conflict_group": None, "evidence": [],
+    })
 
 
 def _raw_option(raw: object) -> tuple[str, str] | None:
@@ -170,6 +176,7 @@ def _literal(text: str) -> str:
 
 def _check_evidence(
     evidence: Sequence[Evidence], documents: Mapping[str, DocumentarySource],
+    *, literal: Callable[[str], str],
 ) -> tuple[str, ...]:
     for item in evidence:
         document = documents.get(item.document_id)
@@ -179,10 +186,10 @@ def _check_evidence(
         original = document.original_text.get(item.page)
         if original is None:
             raise ValueError(f"Evidence page does not exist: {where}")
-        quote = _literal(item.quote)
-        if not quote or quote not in _literal(original):
+        quote = literal(item.quote)
+        if not quote or quote not in literal(original):
             raise ValueError(f"Quote is not literal in the original text: {where}")
-        if not any(quote in _literal(fragment) for fragment in document.supplied_text.get(item.page, ())):
+        if not any(quote in literal(fragment) for fragment in document.supplied_text.get(item.page, ())):
             raise ValueError(f"Quote was not supplied in a single original fragment: {where}")
     return tuple(item.quote for item in evidence)
 
@@ -192,19 +199,19 @@ def _current_form(unit: str) -> str:
     return form[1].upper() if form else ""
 
 
-def _validate_value(value: Value, quantity: Quantity | None) -> Value:
+def _validate_value(value: Value, quantity: Quantity | None, normalize: Callable[..., NormalizedMeasurement]) -> Value:
     """Check numerical consistency and normalize inclusive point ranges."""
     items = numeric_items(value)
     if not items:
         return value
-    normalized = [normalize_measurement(item.value, item.unit, quantity=quantity) for item in items]
+    normalized = [normalize(item.value, item.unit, quantity=quantity) for item in items]
     if len({(item.quantity, item.unit) for item in normalized}) != 1:
         raise ValueError("Numerical values use incompatible dimensions or units")
     for item, measurement in zip(items, normalized, strict=True):
         tolerance = value.tolerance if isinstance(value, RangeValue) else (
             item.tolerance if isinstance(item, TolerancedValue) else None
         )
-        _check_tolerance(tolerance, measurement)
+        _check_tolerance(tolerance, measurement, normalize)
     if isinstance(value, RangeValue) and value.min is not None and value.max is not None:
         lower, upper = normalized
         current_types = {_current_form(item.unit) for item in items}
@@ -225,14 +232,17 @@ def _validate_value(value: Value, quantity: Quantity | None) -> Value:
     return value
 
 
-def _check_tolerance(tolerance: Tolerance | None, measurement: NormalizedMeasurement) -> None:
+def _check_tolerance(
+    tolerance: Tolerance | None, measurement: NormalizedMeasurement,
+    normalize: Callable[..., NormalizedMeasurement],
+) -> None:
     if tolerance is None:
         return
     if is_humidity_point_unit(tolerance.unit):
         if measurement.quantity != "relative_humidity":
             raise ValueError("Humidity-point tolerance requires a humidity measurement")
     elif recognize_unit(tolerance.unit) != "%":
-        deviation = normalize_measurement(
+        deviation = normalize(
             tolerance.lower, tolerance.unit, quantity=measurement.quantity, deviation=True,
         )
         if deviation.unit != measurement.unit:
@@ -240,14 +250,14 @@ def _check_tolerance(tolerance: Tolerance | None, measurement: NormalizedMeasure
 
 
 def _validate_description(
-    raw: object, location: str, documents: Mapping[str, DocumentarySource],
+    raw: object, location: str, check_evidence: Callable[[Sequence[Evidence]], tuple[str, ...]],
     diagnostics: list[ValidationDiagnostic],
 ) -> DescriptiveValue:
     try:
         fact = DescriptiveValue.model_validate(raw)
         if fact.value == "unknown" and fact.evidence:
             raise ValueError("An unknown descriptive value cannot contain evidence")
-        _check_evidence(fact.evidence, documents)
+        check_evidence(fact.evidence)
     except ValueError as error:
         diagnostics.append(ValidationDiagnostic(location, _reason(error), raw))
         return DescriptiveValue(value="unknown", evidence=[])
@@ -279,26 +289,31 @@ def _title_supported(title: str, quotes: Sequence[str]) -> bool:
     if any(_contains_words(phrase, words) for phrase in phrases):
         return True
 
-    @cache
-    def cover(rest: str, unused: frozenset[str]) -> bool:
-        if not rest:
-            return True
-        tokens = rest.split()
-        for phrase in unused:
-            for size in range(len(tokens), 0, -1):
-                part = " ".join(tokens[:size])
-                if (part == phrase or (size > 1 and _contains_words(phrase, part))) and cover(
-                    " ".join(tokens[size:]), unused - {phrase},
-                ):
-                    return True
-        return False
+    tokens = words.split()
 
-    return cover(words, frozenset(phrases))
+    @cache
+    def matches(start: int) -> list[tuple[int, str]]:
+        candidates = []
+        for end in range(len(tokens), start, -1):
+            part = " ".join(tokens[start:end])
+            for phrase in phrases:
+                if part == phrase or (end > start + 1 and _contains_words(phrase, part)):
+                    candidates.append((end, phrase))
+        return candidates
+
+    @cache
+    def cover(start: int, unused: frozenset[str]) -> bool:
+        if start == len(tokens):
+            return True
+        return any(phrase in unused and cover(end, unused - {phrase}) for end, phrase in matches(start))
+
+    return cover(0, frozenset(phrases))
 
 
 def _validate_sources(
     records: Sequence[object], documents: Mapping[str, DocumentarySource], model: str,
     diagnostics: list[ValidationDiagnostic],
+    check_evidence: Callable[[Sequence[Evidence]], tuple[str, ...]],
 ) -> tuple[DocumentSource, ...]:
     valid: dict[str, DocumentSource] = {}
     fallback = f"{model} — Document"
@@ -309,7 +324,7 @@ def _validate_sources(
                 raise ValueError("Unknown or ineligible title document")
             if any(item.document_id != source.document_id for item in source.evidence):
                 raise ValueError("Title evidence belongs to another document")
-            quotes = _check_evidence(source.evidence, documents)
+            quotes = check_evidence(source.evidence)
             if source.title_type == "original":
                 if any(item.page != 1 for item in source.evidence):
                     raise ValueError("Original titles require cover evidence")
@@ -336,10 +351,10 @@ def _validate_sources(
     )
 
 
-def _value_key(value: Value, quantity: Quantity | None) -> tuple:
+def _value_key(value: Value, quantity: Quantity | None, *, normalize: Callable[..., NormalizedMeasurement]) -> tuple:
     """Represent values in a common format for comparison."""
     def measurement(item: NumericValue) -> tuple[NormalizedMeasurement, str]:
-        return normalize_measurement(item.value, item.unit, quantity=quantity), _current_form(item.unit)
+        return normalize(item.value, item.unit, quantity=quantity), _current_form(item.unit)
 
     def tolerance_key(tolerance: Tolerance | None) -> tuple | None:
         if tolerance is None:
@@ -349,7 +364,7 @@ def _value_key(value: Value, quantity: Quantity | None) -> tuple:
         if recognize_unit(tolerance.unit) == "%":
             return "percent", Decimal(str(tolerance.lower)), Decimal(str(tolerance.upper))
         return tuple(
-            normalize_measurement(amount, tolerance.unit, quantity=quantity, deviation=True)
+            normalize(amount, tolerance.unit, quantity=quantity, deviation=True)
             for amount in (tolerance.lower, tolerance.upper)
         )
 
@@ -368,17 +383,22 @@ def _value_key(value: Value, quantity: Quantity | None) -> tuple:
 
 def _scope_key(requirement: TechnicalRequirement) -> tuple:
     """Identify requirements with the same scope of applicability."""
-    conditions = frozenset(map(_literal, requirement.conditions))
+    return requirement.category, requirement.parameter, *_applicability_scope(requirement)
+
+
+def _applicability_scope(requirement: TechnicalRequirement) -> tuple:
+    """Compare where requirements apply independently of their parameters."""
     return (
-        requirement.category, requirement.parameter, requirement.applicability,
+        requirement.applicability,
         frozenset(_literal(model) for model in requirement.models),
-        _literal(requirement.subject or ""), conditions,
+        _literal(requirement.subject or ""), frozenset(map(_literal, requirement.conditions)),
         requirement.alternative_group, requirement.alternative_option,
     )
 
 
 def _consolidate(
     requirements: Sequence[TechnicalRequirement],
+    value_key: Callable[[Value, Quantity | None], tuple],
 ) -> list[TechnicalRequirement]:
     """Merge equivalent requirements and their evidence."""
     equivalent: dict[tuple, TechnicalRequirement] = {}
@@ -391,7 +411,7 @@ def _consolidate(
             continue
         definition = PARAMETERS.get(item.parameter)
         key = (scope, item.obligation, item.conflict_group,
-               _value_key(item.value, definition.quantity if definition else None))
+               value_key(item.value, definition.quantity if definition else None))
         previous = equivalent.get(key, item)
         seen = set()
         evidence = []
@@ -407,6 +427,7 @@ def _consolidate(
 def _validate_conflicts(
     requirements: list[TechnicalRequirement], reported: Mapping[str, Sequence[dict]],
     diagnostics: list[ValidationDiagnostic],
+    value_key: Callable[[Value, Quantity | None], tuple],
 ) -> list[TechnicalRequirement]:
     """Check conflict groups and remove those without distinct, comparable requirements."""
     scopes: dict[str, set[tuple]] = defaultdict(set)
@@ -416,7 +437,7 @@ def _validate_conflicts(
         if group is not None and item.value != "unknown":
             definition = PARAMETERS.get(item.parameter)
             scopes[group].add(_scope_key(item))
-            values[group].add(_value_key(item.value, definition.quantity if definition else None))
+            values[group].add(value_key(item.value, definition.quantity if definition else None))
 
     invalid = {group for group in reported if len(scopes[group]) != 1 or len(values[group]) < 2}
     for group in sorted(invalid):
@@ -432,40 +453,48 @@ def _validate_conflicts(
     ]
 
 
+def _irrelevant_electrical_parameters(
+    requirements: Sequence[TechnicalRequirement], main_scope: tuple,
+) -> dict[tuple, set[str]]:
+    """Find electrical fields that do not apply in each confirmed scope."""
+    choices: dict[tuple, set[tuple[str, str]]] = defaultdict(set)
+    applicable_choices: dict[tuple, set[tuple[str, str]]] = defaultdict(set)
+    for item in requirements:
+        if (item.parameter not in {"electricity_required", "current_type"}
+                or item.applicability != "applicable" or not isinstance(item.value, str)):
+            continue
+        scope = _applicability_scope(item)
+        choice = item.parameter, item.value
+        applicable_choices[scope].add(choice)
+        if item.conflict_group is None:
+            choices[scope].add(choice)
+
+    all_choices = set().union(*applicable_choices.values())
+    irrelevant = {}
+    for scope, confirmed in choices.items():
+        competing = all_choices if scope == main_scope else applicable_choices[scope] | applicable_choices[main_scope]
+        if ("electricity_required", "no") in confirmed and ("electricity_required", "yes") not in competing:
+            irrelevant[scope] = {"voltage", "frequency", "current_type"}
+        elif ("current_type", "DC") in confirmed and not competing & {("current_type", "AC"), ("current_type", "both")}:
+            irrelevant[scope] = {"frequency"}
+    return irrelevant
+
+
 def _complete_essentials(requirements: list[TechnicalRequirement]) -> list[TechnicalRequirement]:
     """Keep omissions unknown, except for explicitly irrelevant electrical fields."""
-    choices = {
-        (item.parameter, item.value)
-        for item in requirements
-        if isinstance(item.value, str) and item.parameter in {"electricity_required", "current_type"}
-        and item.applicability == "applicable"
-        and not (item.models or item.subject or item.conditions
-                 or item.alternative_group or item.conflict_group)
-    }
-    applicable_choices = {
-        (item.parameter, item.value)
-        for item in requirements
-        if isinstance(item.value, str) and item.parameter in {"electricity_required", "current_type"}
-        and item.applicability == "applicable"
-    }
-    irrelevant: set[str] = set()
-    if ("electricity_required", "no") in choices and ("electricity_required", "yes") not in applicable_choices:
-        irrelevant.update(("voltage", "frequency", "current_type"))
-    elif ("current_type", "DC") in choices and not applicable_choices & {
-        ("current_type", "AC"), ("current_type", "both"),
-    }:
-        irrelevant.add("frequency")
+    main_scope = ("applicable", frozenset(), "", frozenset(), None, None)
+    irrelevant = _irrelevant_electrical_parameters(requirements, main_scope)
 
     result = [
         item for item in requirements
-        if not (item.parameter in irrelevant and item.value == "unknown")
+        if not (item.value == "unknown" and item.parameter in irrelevant.get(_applicability_scope(item), ()))
     ]
     present = {
         item.parameter for item in result
         if item.applicability == "applicable" or item.value == "unknown"
     }
     for parameter, definition in PARAMETERS.items():
-        if parameter not in present and parameter not in irrelevant:
+        if parameter not in present and parameter not in irrelevant.get(main_scope, ()):
             result.append(TechnicalRequirement(
                 category=definition.category, parameter=parameter, value="unknown",
                 obligation=None, applicability="applicable", models=[], subject=None,
