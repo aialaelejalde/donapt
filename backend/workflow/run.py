@@ -46,7 +46,7 @@ from backend.workflow.inputs import InitialAssessmentInput
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
 )
-_candidate_checkpoint: ContextVar[CandidateRecord | None] = ContextVar(
+_candidate_checkpoint: ContextVar[tuple[CandidateRecord, Path] | None] = ContextVar(
     "candidate_checkpoint", default=None,
 )
 _LOGGER = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ class AssessmentWorkflow:
         self._accepted_models = {model_comparison_key(model)}
         self._offered: dict[str, set[str]] = {}
         self._web_cache = {}
-        self._search_results: dict[tuple[str, str], list[dict]] = {}
+        self._search_results: dict[tuple[str, str], list[str]] = {}
         self._legal_cache: dict[tuple[str, str], WebReview] = {}
         self._collection = DocumentCollection(
             manufacturer, model, build_document_queries, search_documents,
@@ -317,7 +317,8 @@ class AssessmentWorkflow:
         if legal is None or legal.decision == "technical_unavailable":
             candidate = record.candidate
             try:
-                token = _candidate_checkpoint.set(record if self._workspace is not None else None)
+                checkpoint = (record, self._workspace) if self._workspace is not None else None
+                token = _candidate_checkpoint.set(checkpoint)
                 try:
                     legal = run_legal_review(candidate.document_url, candidate.source_url)
                 finally:
@@ -378,14 +379,19 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
 
     check_cancelled()
     started = monotonic()
-    record = _candidate_checkpoint.get()
+    checkpoint = _candidate_checkpoint.get()
+    record, workspace = checkpoint if checkpoint is not None else (None, None)
     try:
         download = None
-        if record is not None and record.pending_pdf is not None:
+        if record is not None and record.pending_pdf_path is not None:
             if record.pending_document_url != document_url:
                 _clear_candidate_pdf(record)
             else:
-                download = PageResponse(document_url, pdf=record.pending_pdf)
+                try:
+                    download = PageResponse(document_url, pdf=record.pending_pdf_path.read_bytes())
+                except OSError:
+                    _clear_candidate_pdf(record)
+                    raise
         if download is None:
             download = download_pdf(document_url)
     finally:
@@ -405,9 +411,14 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
         )
 
     check_cancelled()
-    if record is not None:
-        if record.pending_pdf is None:
-            record.pending_pdf = download.pdf
+    if record is not None and workspace is not None:
+        if record.pending_pdf_path is None:
+            record.pending_pdf_path = workspace / f"{uuid4().hex}.pdf"
+            try:
+                record.pending_pdf_path.write_bytes(download.pdf)
+            except OSError:
+                _clear_candidate_pdf(record)
+                raise
             record.pending_document_url = document_url
 
         def keep_pages(pages: list[dict]) -> None:
@@ -418,20 +429,32 @@ def run_legal_review(document_url: str, primary_url: str | None) -> LegalReviewR
         )
     else:
         pdf_review = interpret_pdf_review(web_review, download.url, download.pdf)
-    if record is not None and pdf_review.decision != "technical_unavailable":
-        _clear_candidate_pdf(record)
+    authorized = pdf_review.decision == "authorized"
+    pdf_path = None
+    if record is not None:
+        if authorized:
+            pdf_path = record.pending_pdf_path
+            record.pending_pdf_path = None
+        if pdf_review.decision != "technical_unavailable":
+            _clear_candidate_pdf(record)
     return LegalReviewResult(
         pdf_review.decision,
         web_review,
         pdf_review=pdf_review,
-        pdf=download.pdf if pdf_review.decision == "authorized" else None,
-        document_url=download.url if pdf_review.decision == "authorized" else None,
+        pdf=download.pdf if authorized and pdf_path is None else None,
+        document_url=download.url if authorized else None,
+        pdf_path=pdf_path,
     )
 
 
 def _clear_candidate_pdf(record: CandidateRecord) -> None:
     """Release working PDF data when it no longer applies."""
-    record.pending_pdf = None
+    if record.pending_pdf_path is not None:
+        try:
+            record.pending_pdf_path.unlink(missing_ok=True)
+        except OSError:
+            _LOGGER.warning("Could not remove a pending PDF; evaluation cleanup will retry.")
+        record.pending_pdf_path = None
     record.pending_pages = None
     record.pending_document_url = None
 

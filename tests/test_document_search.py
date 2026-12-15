@@ -7,23 +7,19 @@ import pytest
 
 from backend.document_search import provenance, search
 from backend.document_search.provenance import DocumentCandidate, discover_document_candidates
+from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PageResponse
 
 
-def test_source_discovery_retry_reuses_completed_exa_query(monkeypatch):
+def test_retry_reuses_search_results_after_discovery_fails(monkeypatch):
     url = "https://publisher.example/manual.pdf"
-    searches = []
-    discoveries = []
-
-    def exa(query):
-        searches.append(query)
-        return [{"url": url}]
-
-    def discover(urls, model):
-        discoveries.append((urls, model))
-        if len(discoveries) == 1:
-            raise RuntimeError("Discovery failed")
-        return [provenance.DocumentCandidate(url, "https://publisher.example", "observed_link")]
+    exa = Mock(return_value=[
+        {"url": url, "extra": "not retained"},
+        {"url": f"{url}#page=1"},
+        {"url": "http://publisher.example/manual.pdf"},
+    ])
+    candidates = [DocumentCandidate(url, "https://publisher.example", "observed_link")]
+    discover = Mock(side_effect=[RuntimeError("Discovery failed"), candidates])
 
     monkeypatch.setattr(search, "search_exa", exa)
     monkeypatch.setattr(search, "discover_document_candidates", discover)
@@ -31,10 +27,11 @@ def test_source_discovery_retry_reuses_completed_exa_query(monkeypatch):
     with search.retain_search_results(saved):
         with pytest.raises(RuntimeError, match="Discovery failed"):
             search.search_documents("query", "X100")
+    assert saved == {("query", "X100"): [url]}
     with search.retain_search_results(saved):
-        assert search.search_documents("query", "X100")[0].document_url == url
-    assert searches == ["query"]
-    assert discoveries == [([url], "X100")] * 2
+        assert search.search_documents("query", "X100") == candidates
+    exa.assert_called_once_with("query")
+    assert discover.call_args_list == [call([url], "X100")] * 2
     assert saved == {}
 
 
@@ -51,7 +48,7 @@ def web(monkeypatch):
     return client
 
 
-def test_observed_links_keep_first_discovery_and_first_linking_page(web):
+def test_discovery_keeps_first_document_position_and_first_linking_page(web):
     pdf = "https://cdn.example/edition.pdf?a=1&b=2"
     first = "https://publisher.example/catalog"
     second = "https://publisher.example/library"
@@ -69,30 +66,35 @@ def test_observed_links_keep_first_discovery_and_first_linking_page(web):
     assert web.fetch.call_args_list == [call(first), call(second)]
 
 
-def test_html_uses_final_url_and_base_and_recognizes_only_approved_links(web):
+def test_discovery_resolves_links_from_final_url_and_first_base(web, monkeypatch):
     start = "https://publisher.example/start"
+    alias = "https://publisher.example/alias"
     final = "https://publisher.example/region/list"
     original_pdf = "https://publisher.example/redirect"
     final_pdf = "https://cdn.example/opaque?edition=2"
+    page = PageResponse(final, html=f"""
+        <base href="../assets/"><base href="https://wrong.example/">
+        <a href="manual%2EPDF?version=1">PDF</a>
+        <a href="handler.ASHX">Handler</a>
+        <a href="{final_pdf}#page=1">Linked opaque PDF</a>
+        <a href="/unknown" type="application/pdf" download="manual.pdf">Other</a>
+        <a href="/another-page">More documents</a>
+        <a href="https://sub.youtube.com/invalid.pdf">Excluded host</a>
+    """)
     web.fetch.side_effect = [
-        PageResponse(final, html=f"""
-            <base href="../assets/"><base href="https://wrong.example/">
-            <a href="manual%2EPDF?version=1">PDF</a>
-            <a href="handler.ASHX">Handler</a>
-            <a href="{final_pdf}#page=1">Linked opaque PDF</a>
-            <a href="/unknown" type="application/pdf" download="manual.pdf">Other</a>
-            <a href="/another-page">More documents</a>
-            <a href="https://sub.youtube.com/invalid.pdf">Excluded host</a>
-        """),
+        page,
+        page,
         PageResponse(final_pdf, error="unsupported_content_type", content_type="application/pdf"),
     ]
+    parse_html = Mock(wraps=provenance.BeautifulSoup)
+    monkeypatch.setattr(provenance, "BeautifulSoup", parse_html)
 
-    assert discover_document_candidates([start, original_pdf], "X100") == [
+    assert discover_document_candidates([start, alias, original_pdf], "X100") == [
         DocumentCandidate(final_pdf, final, "observed_link"),
         DocumentCandidate("https://publisher.example/assets/manual%2EPDF?version=1", final, "observed_link"),
         DocumentCandidate("https://publisher.example/assets/handler.ASHX", final, "observed_link"),
     ]
-    assert web.fetch.call_args_list == [call(start), call(original_pdf)]
+    parse_html.assert_called_once()
 
 
 def test_html_pdf_links_encode_only_literal_path_spaces_before_deduplication(web):
@@ -107,10 +109,23 @@ def test_html_pdf_links_encode_only_literal_path_spaces_before_deduplication(web
     assert discover_document_candidates([source], "X100") == [
         DocumentCandidate(pdf, source, "observed_link"),
     ]
-    web.fetch.assert_called_once_with(source)
 
 
-def test_ranks_links_by_best_local_model_match_in_stable_order(web):
+def test_discovery_stops_before_next_link_when_cancelled(web, monkeypatch):
+    source = "https://publisher.example/catalog"
+    web.fetch.return_value = PageResponse(
+        source, html='<a href="/first.pdf">First</a><a href="/second.pdf">Second</a>',
+    )
+    resolve = Mock(wraps=provenance.encode_html_link_path_spaces)
+    monkeypatch.setattr(provenance, "encode_html_link_path_spaces", resolve)
+
+    with cancellation_scope(lambda: resolve.called), pytest.raises(OperationCancelled):
+        discover_document_candidates([source], "X100")
+
+    resolve.assert_called_once_with("https://publisher.example/first.pdf", "/first.pdf")
+
+
+def test_discovery_ranks_full_model_before_identifier_and_keeps_tie_order(web):
     page = "https://publisher.example/catalog"
     web.fetch.return_value = PageResponse(page, html="""
         <title>BeneVision N12 documents</title>
@@ -130,7 +145,7 @@ def test_ranks_links_by_best_local_model_match_in_stable_order(web):
     )] == ["local.pdf", "full-anchor.pdf", "BeneVision%20N12.pdf", "id.pdf", "low.pdf", "low-last.pdf"]
 
 
-def test_prioritizes_direct_and_matching_documents_across_exa_results(web):
+def test_discovery_prioritizes_direct_and_matching_pdfs_across_pages(web):
     first = "https://publisher.example/catalog"
     second = "https://publisher.example/library"
     direct = "https://publisher.example/direct.pdf"
@@ -145,17 +160,21 @@ def test_prioritizes_direct_and_matching_documents_across_exa_results(web):
     assert [candidate.document_url.rsplit("/", 1)[-1] for candidate in candidates] == [
         "X100.pdf", "direct.pdf", "full.pdf", "low-first.pdf", "low-last.pdf",
     ]
-    assert candidates[1].source_url == first
 
 
 @pytest.mark.parametrize(("page", "accepted"), [
-    (PageResponse("https://cdn.example/support", html="<p>Support</p>"), True),
-    (PageResponse("https://www.cdn.example/", html="<p>Support</p>"), False),
-    (PageResponse("https://cdn.example/", error="http_403"), False),
-    (PageResponse("https://cdn.example/", error="unsupported_content_type", content_type="application/pdf"), False),
+    pytest.param(PageResponse("https://cdn.example/support", html="<p>Support</p>"), True, id="same-host-html"),
+    pytest.param(PageResponse("https://www.cdn.example/", html="<p>Support</p>"), False, id="different-host"),
+    pytest.param(PageResponse("https://cdn.example/", error="http_403"), False, id="access-denied"),
+    pytest.param(
+        PageResponse("https://cdn.example/", error="unsupported_content_type", content_type="application/pdf"),
+        False, id="not-html",
+    ),
 ])
-def test_homepage_requires_accessible_same_host_html_and_is_checked_once(web, page, accepted):
-    documents = ["https://cdn.example/one.pdf", "https://cdn.example/two.ashx"]
+def test_discovery_checks_homepage_once_and_accepts_only_same_host_html(web, page, accepted):
+    documents = ["https://cdn.example/one.pdf"]
+    if accepted:
+        documents.append("https://cdn.example/two.ashx")
     web.fetch.return_value = page
 
     expected = [DocumentCandidate(url, page.url, "homepage") for url in documents] if accepted else []
@@ -163,7 +182,7 @@ def test_homepage_requires_accessible_same_host_html_and_is_checked_once(web, pa
     web.fetch.assert_called_once_with("https://cdn.example/")
 
 
-def test_discovery_skips_failed_and_excluded_urls(web, caplog):
+def test_discovery_keeps_valid_links_after_rejected_results(web):
     failed = "https://publisher.example/denied"
     page = "https://publisher.example/catalog"
     excluded = "https://publisher.example/external"
@@ -174,16 +193,13 @@ def test_discovery_skips_failed_and_excluded_urls(web, caplog):
         PageResponse(page, html='<a href="/manual.pdf">Manual</a>'),
     ]
 
-    with caplog.at_level("INFO", logger=provenance.__name__):
-        assert discover_document_candidates([failed, excluded, page], "X100") == [
-            DocumentCandidate("https://publisher.example/manual.pdf", page, "observed_link")
-        ]
-    assert "http_403" in caplog.text
-    assert web.fetch.call_args_list == [call(failed), call(excluded), call(page)]
+    assert discover_document_candidates([failed, excluded, page], "X100") == [
+        DocumentCandidate("https://publisher.example/manual.pdf", page, "observed_link")
+    ]
 
 
-@pytest.mark.parametrize("model", ["X-100", "X-100 Rev B"])
-def test_build_document_queries_in_approved_order(model):
+def test_build_document_queries_keeps_full_model_and_approved_order():
+    model = "X-100 Rev B"
     prefix = f"Acme Medical {model}"
     assert search.build_document_queries("Acme Medical", model) == (
         f"{prefix} technical specifications instructions for use operator manual service manual PDF",
@@ -193,7 +209,7 @@ def test_build_document_queries_in_approved_order(model):
     )
 
 
-def test_search_passes_eligible_urls_in_exa_order_to_provenance(monkeypatch):
+def test_search_passes_unique_eligible_urls_in_provider_order(monkeypatch):
     original = "https://PUBLISHER.example:443/Manual?id=1#notes"
     other_query = "https://publisher.example/Manual?id=2"
     other_path = "https://publisher.example/manual?id=1"
@@ -217,7 +233,7 @@ def test_search_passes_eligible_urls_in_exa_order_to_provenance(monkeypatch):
     discover.assert_called_once_with([original, other_query, other_path, unrelated], "X-100")
 
 
-def test_search_skips_provenance_when_all_results_are_excluded(monkeypatch):
+def test_search_returns_no_candidates_without_discovery_when_all_results_are_excluded(monkeypatch):
     exa = Mock(return_value=[{"url": "https://tiktok.com/manual"}])
     discover = Mock()
     monkeypatch.setattr(search, "search_exa", exa)

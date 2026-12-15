@@ -19,7 +19,7 @@ from backend.document_identity import identity as document_identity
 from backend.document_identity.identity import DocumentIdentity, DocumentVariant
 from backend.document_search import search as document_search
 from backend.document_search.collection import DocumentCollection
-from backend.document_search.provenance import DocumentCandidate
+from backend.document_search.provenance import DocumentCandidate, inspection_failures
 from backend.environmental_data import climate
 from backend.environmental_data.location import Location, search_locations, select_location
 from backend.integrations.openai import count_input_tokens
@@ -444,10 +444,7 @@ def test_document_collection_stops_at_three_and_keeps_legal_and_identity_results
     assert assessment.search_status == "completed"
     authorized = assessment.documents
 
-    search.assert_called_once_with(
-        "Acme X100 Rev B technical specifications instructions for use operator manual service manual PDF",
-        "X100 Rev B",
-    )
+    search.assert_called_once_with(run.build_document_queries("Acme", "X100 Rev B")[0], "X100 Rev B")
     assert review.call_args_list == [
         call(candidate.document_url, candidate.source_url) for candidate in candidates[:3]
     ]
@@ -471,7 +468,7 @@ def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(mon
         for batch in range(4)
     ]
     duplicate = DocumentCandidate(
-        "https://PUBLISHER.example:443/0-0.pdf#notes", "https://publisher.example/other", "observed_link"
+        "https://PUBLISHER.example:443/0-%30.pdf#notes", "https://publisher.example/other", "observed_link"
     )
     resurfaced = batches[0][5]
     invalid = DocumentCandidate("https://publisher.example:bad/invalid.pdf", PRIMARY, "observed_link")
@@ -491,12 +488,13 @@ def test_document_collection_caps_reviews_and_does_not_carry_over_candidates(mon
     ]
 
 
-def test_document_collection_skips_unpreparable_url_and_requests_only_the_reviewed_url(
+def test_document_collection_reviews_and_downloads_each_prepared_url_once(
     monkeypatch, caplog,
 ):
     bad = DocumentCandidate("https://*.example/manual.pdf", PRIMARY, "observed_link")
     candidate = DocumentCandidate(DOCUMENT, PRIMARY, "observed_link")
-    monkeypatch.setattr(run, "search_documents", Mock(return_value=[bad, candidate]))
+    duplicate = DocumentCandidate(DOWNLOAD_URL, PRIMARY, "observed_link")
+    monkeypatch.setattr(run, "search_documents", Mock(return_value=[bad, candidate, duplicate]))
     web = Mock(return_value=WebReview("internal_review_required", [], {}))
     monkeypatch.setattr(run, "interpret_web_review", web)
     monkeypatch.setattr(run, "interpret_pdf_review", Mock(return_value=PdfReview("authorized", pages=PAGES)))
@@ -509,10 +507,10 @@ def test_document_collection_skips_unpreparable_url_and_requests_only_the_review
     send = Mock(return_value=response)
     monkeypatch.setattr(PublicHttpsAdapter, "send", send)
 
-    with caplog.at_level("INFO", logger=run.__name__):
+    with caplog.at_level("INFO", logger=DocumentCollection.__module__):
         authorized = finish_assessment().documents
 
-    assert "URL could not be prepared" in caplog.text
+    assert "invalid document or source URL" in caplog.text
     assert [item.candidate for item in authorized] == [candidate]
     web.assert_called_once_with(PRIMARY, DOWNLOAD_URL)
     send.assert_called_once()
@@ -551,7 +549,7 @@ def test_document_collection_keeps_authorized_results_after_search_failure(monke
         run.AuthorizedDocument(second, granted, MATCH),
     )
     assert identify.call_args_list == [call("Acme", "X100", PAGES)] * 2
-    assert "Document search query 2 failed: Exa request failed." in caplog.text
+    assert "Document search query 2 failed: RuntimeError" in caplog.text
     assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
     assert discover.call_count == 2
     assert review.call_args_list == [
@@ -571,6 +569,109 @@ def test_empty_search_outcome_distinguishes_failed_queries(monkeypatch, successf
     assert assessment.search_status == expected
     assert assessment.documents == ()
     assert exa.call_args_list == [call(query) for query in run.build_document_queries("Acme", "X100")]
+
+
+@pytest.mark.parametrize(("fallback", "review_count"), [
+    pytest.param(False, 1, id="catalog"),
+    pytest.param(True, 1, id="homepage"),
+    pytest.param(False, 5, id="catalog-with-no-review-slots-left"),
+])
+def test_collection_retry_refreshes_only_failed_inspection_and_keeps_review_budget(
+    monkeypatch, integrated_backend, fallback, review_count,
+):
+    unavailable_url = "https://other.example/" if fallback else "https://other.example/library"
+    recovered_pdf = "https://other.example/manual.pdf"
+    result_url = recovered_pdf if fallback else unavailable_url
+    exa = Mock(side_effect=[[{"url": PRIMARY}, {"url": result_url}], [], [], []])
+    services = integrated_backend
+    restricted = run.LegalReviewResult("restricted", WebReview("restricted", None, {}))
+    services.legal.side_effect = [services.legal.return_value, *([restricted] * (review_count - 1)),
+                                  services.legal.return_value]
+    monkeypatch.setattr(run, "search_documents", document_search.search_documents)
+    monkeypatch.setattr(document_search, "search_exa", exa)
+
+    def reply(status, content):
+        response = requests.Response()
+        response.status_code = status
+        response.headers["Content-Type"] = "text/html"
+        response._content = content.encode()
+        response._content_consumed = True
+        return response
+
+    catalog = "".join(f'<a href="/manual-{index}.pdf">Manual</a>' for index in range(review_count))
+    send = Mock(side_effect=[
+        reply(200, catalog),
+        reply(503, ""),
+        reply(200, f'<a href="{recovered_pdf}">Manual</a>'),
+    ])
+    monkeypatch.setattr(PublicHttpsAdapter, "send", send)
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert assessment.advance() == ()
+    has_review_slots = review_count < 5
+    assert assessment.search_status == ("partial" if has_review_slots else "completed")
+    assert assessment.document_collection_incomplete_due_to_error is has_review_slots
+    first, = assessment.documents
+    assert services.legal.call_count == review_count
+
+    assert assessment.retry("collection") == ()
+
+    assert assessment.documents[0] is first
+    assert assessment.search_status == "completed"
+    assert not assessment.document_collection_incomplete_due_to_error
+    assert exa.call_count == 4
+    expected_requests = [PRIMARY, unavailable_url]
+    if has_review_slots:
+        expected_requests.append(unavailable_url)
+        assert services.legal.call_count == 2
+        assert assessment.documents[1].candidate.document_url == recovered_pdf
+    else:
+        assert services.legal.call_count == 5
+        assert assessment.documents == (first,)
+    assert [args.args[0].url for args in send.call_args_list] == expected_requests
+
+
+def test_collection_retries_legal_and_identity_failures_but_not_inspection_at_review_limit(integrated_backend):
+    services = integrated_backend
+    candidates = [
+        DocumentCandidate(f"https://publisher.example/manual-{index}.pdf", PRIMARY, "observed_link")
+        for index in range(5)
+    ]
+
+    first_query = run.build_document_queries("Acme", "X100")[0]
+
+    def search(query, model):
+        if query != first_query:
+            return []
+        failures = inspection_failures.get()
+        assert failures is not None
+        failures.add("http_503")
+        return candidates
+
+    successful_review = services.legal.return_value
+    services.search.side_effect = search
+    services.legal.side_effect = [
+        run.LegalReviewResult("technical_unavailable", WebReview("technical_unavailable", None, {})),
+        successful_review,
+        *([run.LegalReviewResult("restricted", WebReview("restricted", None, {}))] * 3),
+        successful_review,
+    ]
+    services.identity.side_effect = [RuntimeError("Identity unavailable"), MATCH, MATCH]
+    assessment = run.AssessmentWorkflow("Acme", "X100")
+
+    assert assessment.advance() == ()
+    assert assessment.search_status == "completed"
+    assert assessment.document_collection_incomplete_due_to_error
+
+    assert assessment.retry("collection") == ()
+
+    assert services.search.call_count == 4
+    assert services.legal.call_args_list == [
+        call(item.document_url, item.source_url) for item in [*candidates, candidates[0]]
+    ]
+    assert services.identity.call_count == 3
+    assert [item.candidate for item in assessment.documents] == candidates[:2]
+    assert not assessment.document_collection_incomplete_due_to_error
 
 
 def test_document_collection_shares_html_but_not_failed_review_between_pdfs(monkeypatch):
@@ -829,26 +930,11 @@ def test_successive_refinements_reject_all_previously_accepted_names(collection)
     assert identify.call_count == 3
 
 
-def test_three_revalidated_documents_need_no_new_search(collection):
-    candidates, search, review, identify = collection
-    search.return_value = candidates
-    identify.side_effect = [
-        MATCH, MATCH, _match_with_variants("X100-A"), MATCH, MATCH, MATCH,
-    ]
-    assessment = run.AssessmentWorkflow("Acme", "X100")
-
-    assert [option.name for option in assessment.advance()] == ["X100-A"]
-    assert assessment.respond_to_clarification("other", "X100-A") == ()
-
-    assert assessment.complete
-    assert [document.candidate for document in assessment.documents] == candidates[:3]
-    search.assert_called_once()
-    assert review.call_count == 3
-    assert identify.call_args_list[-3:] == [call("Acme", "X100-A", PAGES)] * 3
-
-
-@pytest.mark.parametrize("third_match", [MATCH, _match_with_variants("X100-A1")])
-def test_three_matches_finish_before_the_remaining_reevaluation_queue(collection, third_match):
+@pytest.mark.parametrize(("choice", "third_match"), [
+    pytest.param("other", MATCH, id="manual-model"),
+    pytest.param("detected", _match_with_variants("X100-A1"), id="new-clarification"),
+])
+def test_collection_stops_at_three_revalidated_matches_without_new_search(collection, choice, third_match):
     candidates, search, review, identify = collection
     search.return_value = candidates[:5]
     absent = DocumentIdentity("not_confirmed", "Not enough evidence.", [])
@@ -858,7 +944,7 @@ def test_three_matches_finish_before_the_remaining_reevaluation_queue(collection
     assessment = run.AssessmentWorkflow("Acme", "X100")
 
     assert [option.name for option in assessment.advance()] == ["X100-A"]
-    pending = assessment.respond_to_clarification("detected", "X100-A")
+    pending = assessment.respond_to_clarification(choice, "X100-A")
     if third_match.variants:
         assert [option.name for option in pending] == ["X100-A1"]
         assert not assessment.complete
@@ -870,7 +956,7 @@ def test_three_matches_finish_before_the_remaining_reevaluation_queue(collection
     assert [document.candidate for document in assessment.documents] == candidates[:3]
     search.assert_called_once()
     assert review.call_count == 5
-    assert identify.call_count == 8
+    assert identify.call_args_list[5:] == [call("Acme", "X100-A", PAGES)] * 3
 
 
 def test_older_cached_match_does_not_override_latest_reevaluation_eligibility(collection):
@@ -1510,10 +1596,10 @@ def test_retry_collection_replays_only_failed_queries_and_candidate_operations(l
     assert not services.assess.call_args.args[0].document_collection_incomplete_due_to_error
 
 
-def test_retry_legal_reuses_web_download_and_valid_ocr_after_pdf_model_failure(
+def test_retry_legal_reuses_saved_pdf_and_pages_then_releases_workspace(
     lifecycle, form, integrated_backend, monkeypatch,
 ):
-    manager, _, _ = lifecycle
+    manager, _, root = lifecycle
     services = integrated_backend
     monkeypatch.setattr(run, "run_legal_review", run_legal_review_original)
     web = Mock(return_value=WebReview("internal_review_required", assessment_rows(), {}))
@@ -1532,6 +1618,9 @@ def test_retry_legal_reuses_web_download_and_valid_ocr_after_pdf_model_failure(
 
     entry = manager.start("owner", _initial_input(form))
     failed = _wait_state(manager, "owner", entry.id, "failed")
+    workspace = root / f"assessment-{entry.id}"
+    pending_path, = workspace.glob("*.pdf")
+    assert pending_path.read_bytes() == PDF
     services.identity.assert_not_called()
     manager.retry("owner", entry.id, attempt_id=failed.attempt_id)
     _wait_state(manager, "owner", entry.id, "completed")
@@ -1540,6 +1629,10 @@ def test_retry_legal_reuses_web_download_and_valid_ocr_after_pdf_model_failure(
     pages.assert_called_once()
     assert generate.call_count == 2
     services.identity.assert_called_once()
+    document, = services.extract.call_args.args[3]
+    assert document.legal_review.pdf_path == pending_path
+    assert document.legal_review.pdf is None
+    assert not workspace.exists()
 
 
 def test_retry_collection_changes_extraction_input_but_keeps_independent_environment(

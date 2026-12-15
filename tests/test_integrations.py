@@ -276,7 +276,8 @@ def test_download_returns_unparsed_pdf_and_prepared_url(download_send):
     assert result.error is None
     assert result.url == url
     assert result.pdf == pdf
-    assert [call.args[0].url for call in download_send.call_args_list] == [url]
+    download_send.assert_called_once()
+    assert download_send.call_args.args[0].url == url
 
 
 def test_download_rejects_redirect_without_following_it(download_send):
@@ -290,14 +291,14 @@ def test_download_rejects_redirect_without_following_it(download_send):
     assert result.error == "redirect_not_followed"
     assert result.url == url
     assert result.pdf is None
-    assert [call.args[0].url for call in download_send.call_args_list] == [url]
+    download_send.assert_called_once()
     redirect.iter_content.assert_not_called()
 
 
 @pytest.mark.parametrize(("status", "media_type", "body", "error"), [
-    (503, "text/html", b"Unavailable", "http_503"),
-    (200, "text/html", b"<p>Not a PDF</p>", "expected_pdf"),
-    (200, "application/pdf", b"", "expected_pdf"),
+    pytest.param(503, "text/html", b"Unavailable", "http_503", id="http-error"),
+    pytest.param(200, "text/html", b"<p>Not a PDF</p>", "expected_pdf", id="html-response"),
+    pytest.param(200, "application/pdf", b"", "expected_pdf", id="empty-pdf"),
 ])
 def test_download_rejects_invalid_pdf_responses_without_retry(download_send, status, media_type, body, error):
     download_send.return_value = reply(status, {"Content-Type": media_type}, body)

@@ -6,13 +6,16 @@ and associates them with source web pages.
 import logging
 import re
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import unquote, urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
+from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import (
     PageResponse,
+    PublicWeb,
     UnsafeAddress,
     encode_html_link_path_spaces,
     open_public_web,
@@ -29,6 +32,9 @@ _HIDDEN_STYLE = re.compile(
     re.IGNORECASE,
 )
 _LOGGER = logging.getLogger(__name__)
+
+type UrlKey = tuple[str, str, str]
+inspection_failures: ContextVar[set[str] | None] = ContextVar("inspection_failures", default=None)
 
 
 @dataclass(frozen=True)
@@ -52,7 +58,7 @@ def is_eligible_url(url: str) -> bool:
     )
 
 
-def url_deduplication_key(url: str) -> tuple[str, str, str]:
+def url_deduplication_key(url: str) -> UrlKey:
     """Generate a normalized URL key for duplicate detection."""
     address, separator, query = url.split("#", 1)[0].partition("?")
     parts = urlsplit(address)
@@ -64,59 +70,39 @@ def discover_document_candidates(
 ) -> list[DocumentCandidate]:
     """Find potential technical PDFs and associate them with source web pages."""
     with open_public_web(timeout=WEB_REQUEST_TIMEOUT, html_only=True) as web:
-        responses = {}
-        direct = {}
-        resolved_documents = {}
-        pages = {}
-        for rank, url in enumerate(urls):
-            if _has_document_suffix(url):
-                direct[rank] = url
-                continue
-            key = url_deduplication_key(url)
-            if key not in responses:
-                responses[key] = web.fetch(url)
-            response = responses[key]
-            if not is_eligible_url(response.url):
-                continue
-            responses.setdefault(url_deduplication_key(response.url), response)
-            if response.error == "unsupported_content_type" and response.content_type == "application/pdf":
-                direct[rank] = response.url
-                if key != url_deduplication_key(response.url):
-                    resolved_documents.setdefault(url_deduplication_key(response.url), response.url)
-            elif response.error is None and response.html:
-                pages[rank] = response
-            elif response.error:
-                _LOGGER.info("Discovery inspection on %s failed: %s", urlsplit(url).hostname, response.error)
-
+        responses: dict[UrlKey, PageResponse] = {}
+        direct, pages, resolved_documents = _inspect_results(web, urls, responses)
         direct_keys = {url_deduplication_key(url) for url in direct.values()}
         full_model = _model_pattern(model)
         identifier = re.split(r"[\s_-]+", model.strip())[-1]
-        alternative = (
+        identifier_pattern = (
             _model_pattern(identifier)
             if re.fullmatch(r"(?=.*[a-zA-Z])(?=.*[0-9])[a-zA-Z0-9]+", identifier)
             else None
         )
-        observed_sources = {}
-        documents = {}
+        observed_sources: dict[UrlKey, str] = {}
+        documents: dict[UrlKey, str] = {}
         preferred_keys = set(direct_keys)
         for rank in range(len(urls)):
+            check_cancelled()
             if rank in direct:
                 url = direct[rank]
                 documents.setdefault(url_deduplication_key(url), url)
             elif rank in pages:
-                page = pages[rank]
+                page_url, html = pages[rank]
                 for key, url, matches_model in _extract_ranked_document_links(
-                    page.url, page.html, direct_keys, full_model, alternative
+                    page_url, html, direct_keys, full_model, identifier_pattern
                 ):
                     documents.setdefault(key, url)
-                    observed_sources.setdefault(key, page.url)
+                    observed_sources.setdefault(key, page_url)
                     if matches_model:
                         preferred_keys.add(key)
 
         preferred_candidates = []
         other_candidates = []
-        homepages = {}
+        homepages: dict[str, str | None] = {}
         for key, url in documents.items():
+            check_cancelled()
             url = resolved_documents.get(key, url)
             candidates = preferred_candidates if key in preferred_keys else other_candidates
             if key in observed_sources:
@@ -134,14 +120,65 @@ def discover_document_candidates(
                     else:
                         if homepage_key not in responses:
                             responses[homepage_key] = web.fetch(root)
-                        homepages[host] = _get_same_host_homepage_url(responses[homepage_key], host)
+                        response = responses[homepage_key]
+                        _record_inspection_failure(response.error)
+                        homepages[host] = _get_same_host_homepage_url(response, host)
                 if source := homepages[host]:
                     candidates.append(DocumentCandidate(url, source, "homepage"))
         return preferred_candidates + other_candidates
 
 
-def _extract_ranked_document_links(page_url, html, direct_keys, full_model, alternative):
-    """Extract unique document links from HTML and prioritize them by model match."""
+def _inspect_results(
+    web: PublicWeb, urls: list[str], responses: dict[UrlKey, PageResponse],
+) -> tuple[dict[int, str], dict[int, tuple[str, str]], dict[UrlKey, str]]:
+    """Find direct documents and keep each final HTML page at its first rank."""
+    direct: dict[int, str] = {}
+    pages: dict[int, tuple[str, str]] = {}
+    resolved_documents: dict[UrlKey, str] = {}
+    seen_pages: set[UrlKey] = set()
+    for rank, url in enumerate(urls):
+        check_cancelled()
+        if _has_document_suffix(url):
+            direct[rank] = url
+            continue
+        key = url_deduplication_key(url)
+        if key not in responses:
+            responses[key] = web.fetch(url)
+        response = responses[key]
+        if not is_eligible_url(response.url):
+            continue
+        final_key = url_deduplication_key(response.url)
+        if response.error == "unsupported_content_type" and response.content_type == "application/pdf":
+            responses.setdefault(final_key, response)
+            direct[rank] = response.url
+            if key != final_key:
+                resolved_documents.setdefault(final_key, response.url)
+        elif response.error is None and response.html:
+            responses.setdefault(final_key, response)
+            if final_key not in seen_pages:
+                pages[rank] = response.url, response.html
+                seen_pages.add(final_key)
+        elif response.error:
+            _record_inspection_failure(response.error)
+            _LOGGER.info("Discovery inspection on %s failed: %s", urlsplit(url).hostname, response.error)
+    return direct, pages, resolved_documents
+
+
+def _record_inspection_failure(error: str | None) -> None:
+    """Keep temporary web errors separate from source exclusions."""
+    failures = inspection_failures.get()
+    if failures is not None and error and (
+        error in {"request_timeout", "request_failed", "http_408", "http_429"}
+        or error.startswith("http_5")
+    ):
+        failures.add(error)
+
+
+def _extract_ranked_document_links(
+    page_url: str, html: str, direct_keys: set[UrlKey],
+    full_model: re.Pattern[str] | None, identifier_pattern: re.Pattern[str] | None,
+) -> list[tuple[UrlKey, str, bool]]:
+    """Rank links using their URLs and nearby visible text."""
     soup = BeautifulSoup(html, "html.parser")
     for node in soup.find_all(["script", "style", "template", "noscript", "svg"]):
         if node.parent is not None:
@@ -154,8 +191,10 @@ def _extract_ranked_document_links(page_url, html, direct_keys, full_model, alte
 
     anchors = [(anchor, anchor["href"].strip()) for anchor in soup.find_all("a", href=True)]
     _remove_hidden_elements(soup)
-    links = {}
+    links: dict[UrlKey, tuple[str, int]] = {}
+    row_text: dict[int, str] = {}
     for anchor, href in anchors:
+        check_cancelled()
         if not href or href.startswith("#"):
             continue
         try:
@@ -170,9 +209,9 @@ def _extract_ranked_document_links(page_url, html, direct_keys, full_model, alte
         fields = [_normalize(unquote(url))]
         if anchor.parent is not None:
             label = _text(anchor)
-            fields += [_normalize(label), _normalize(_local_context(anchor, label))]
+            fields += [_normalize(label), _normalize(_local_context(anchor, label, row_text))]
         priority = 3
-        for rank, pattern in enumerate((full_model, alternative), start=1):
+        for rank, pattern in enumerate((full_model, identifier_pattern), start=1):
             if pattern is not None and any(pattern.search(field) for field in fields):
                 priority = rank
                 break
@@ -194,10 +233,13 @@ def _get_same_host_homepage_url(response: PageResponse, host: str) -> str | None
     return response.url
 
 
-def _local_context(anchor, label: str) -> str:
+def _local_context(anchor: Tag, label: str, row_text: dict[int, str]) -> str:
     """Read nearby descriptive text, not the whole catalog or page."""
     if row := anchor.find_parent("tr"):
-        return _text(row)[:800]
+        row_id = id(row)
+        if row_id not in row_text:
+            row_text[row_id] = _text(row)[:800]
+        return row_text[row_id]
     for block in list(anchor.parents)[:5]:
         if block.name in _CONTAINERS:
             break
@@ -235,7 +277,7 @@ def _remove_hidden_elements(soup: BeautifulSoup) -> None:
             node.decompose()
 
 
-def _text(node) -> str:
+def _text(node: Tag) -> str:
     return " ".join(node.get_text(" ", strip=True).split())
 
 
