@@ -73,7 +73,7 @@ def evaluate(context):
     if any(item.get("type") == "function_call" for item in output):
         raise ContextualFailure("invalid_response", "Unexpected tool call")
     try:
-        return read_output_json(output)
+        return read_output_json(output, reject_duplicate_keys=True)
     except ValueError as error:
         raise ContextualFailure("invalid_response", str(error)) from None
 

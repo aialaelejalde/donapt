@@ -101,6 +101,8 @@ class Evaluation(_Record):
 
 
 class DeterministicRevision(_Record):
+    """A change to an earlier finding based on the equipment or facility notes."""
+
     requirement_id: Nonblank
     applicability: Applicability
     status: Status | None

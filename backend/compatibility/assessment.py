@@ -17,7 +17,7 @@ from backend.technical_extraction.schema import Evidence
 def assess(inputs: AssessmentInput) -> AssessmentResult:
     """Evaluate equipment compatibility with the receiving healthcare facility."""
     extraction = inputs.extraction
-    requirements, assignments, evidence = _index(extraction.requirements)
+    requirements, assignments, evidence, document_refs = _index(extraction.requirements)
     answers = inputs.answers.visible()
     form_refs = {key: f"form:{key}" for key, value in answers.items()
                  if value is not None and (not isinstance(value, str) or value.strip())}
@@ -27,7 +27,8 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     if environment is not None and environment.locality_id != inputs.locality_id:
         environment = None
     geographic = environment.model_dump(exclude_none=True) if environment is not None else {}
-    evidence.update({f"geo:{key}": value for key, value in geographic.items()})
+    geographic_refs = {key: f"geo:{key}" for key in geographic}
+    evidence.update({ref: geographic[key] for key, ref in geographic_refs.items()})
 
     condition_id = direct_evaluation.REPORTED_CONDITION
     while condition_id in assignments:
@@ -39,7 +40,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     unknown_variant = inputs.variant_status == "unknown"
     for key, assignment in assignments.items():
         if unknown_variant and all(requirements[member].models for member in assignment.members):
-            variant_findings[key] = _unknown_variant_finding(assignment, evidence)
+            variant_findings[key] = _unknown_variant_finding(assignment, document_refs)
             continue
         finding = None
         if assignment.alternative_group is None:
@@ -48,7 +49,7 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
                 finding = Finding(key, "uncertain", "not_confirmed",
                                   "The specification is not documented in the available information.", (), "python")
             else:
-                finding = direct_evaluation.evaluate(key, requirements, answers, environment)
+                finding = direct_evaluation.evaluate(key, requirements, answers, environment, document_refs)
         if finding is None:
             pending[key] = assignment
         else:
@@ -69,24 +70,11 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     originals = ()
     technical_failure = False
     if (pending or has_notes) and any(item.value != "unknown" and item.evidence for item in requirements.values()):
-        context = {
-            "equipment": {
-                "manufacturer": inputs.manufacturer, "model": inputs.model,
-                "variant_status": inputs.variant_status,
-            },
-            "assignments": [asdict(item) for item in pending.values()],
-            "requirements": {
-                key: item.model_dump(mode="json", exclude={"evidence"}) | {
-                    "evidence": [f"doc:{key}:{i}" for i in range(len(item.evidence))]
-                } for key, item in requirements.items()
-            },
-            "incomplete_options": sorted(extraction.incomplete_options),
-            "deterministic_findings": [asdict(item) for item in findings],
-            "visible_answers": {key: form_refs.get(key) for key in answers},
-            "environment": {key: f"geo:{key}" for key in geographic} if environment is not None else None,
-            "evidence": {key: value.model_dump(mode="json") if isinstance(value, Evidence) else value
-                         for key, value in evidence.items()},
-        }
+        context = _prepare_context(
+            inputs, pending, requirements, document_refs, findings,
+            {key: form_refs.get(key) for key in answers},
+            geographic_refs if environment is not None else None, evidence,
+        )
         try:
             raw = contextual_evaluation.evaluate(context)
         except (ValueError, RuntimeError, OSError) as error:
@@ -94,17 +82,17 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
             code = error.code if isinstance(error, contextual_evaluation.ContextualFailure) else type(error).__name__
             cause = error.cause if isinstance(error, contextual_evaluation.ContextualFailure) else None
             diagnostics = (ContextualDiagnostic("response", None, code, cause),)
-            technical_failure = unidentified = True
+            technical_failure = notes_review_incomplete = True
         else:
-            findings, diagnostics, originals, unidentified = contextual_validation.validate_response(
-                raw, pending, deterministic, requirements, evidence, extraction.incomplete_options,
+            findings, diagnostics, originals, notes_review_incomplete = contextual_validation.validate_response(
+                raw, pending, deterministic, requirements, evidence, extraction.incomplete_options, document_refs,
             )
             if unknown_variant:
                 findings = tuple(
-                    _limit_variant_option(finding, pending, requirements, evidence) for finding in findings
+                    _limit_variant_option(finding, pending, requirements, document_refs) for finding in findings
                 )
             technical_failure = any(finding.synthetic for finding in findings)
-        if has_notes and unidentified:
+        if has_notes and notes_review_incomplete:
             limitations += ("The check for conflicts with the additional information was incomplete.",)
 
     findings += tuple(variant_findings.values())
@@ -114,20 +102,40 @@ def assess(inputs: AssessmentInput) -> AssessmentResult:
     )
     reporting_data = _prepare_reporting_data(inputs, requirements, assignments, evidence, answers, environment,
                              findings, outcome, limitations, condition_id)
-    trace = _prepare_trace(inputs, requirements, assignments, evidence, findings, originals)
+    trace = _prepare_trace(inputs, requirements, assignments, evidence, findings, originals, document_refs)
     return AssessmentResult(reporting_data, diagnostics, originals, extraction.diagnostics,
                             extraction.retrieval_diagnostics, trace)
 
 
-def _unknown_variant_finding(assignment, evidence):
+def _prepare_context(inputs, pending, requirements, document_refs, findings, visible_answers, environment, evidence):
+    """Prepare the facts, findings and evidence for contextual evaluation."""
+    return {
+        "equipment": {
+            "manufacturer": inputs.manufacturer, "model": inputs.model,
+            "variant_status": inputs.variant_status,
+        },
+        "assignments": [asdict(item) for item in pending.values()],
+        "requirements": {
+            key: item.model_dump(mode="json", exclude={"evidence"}) | {"evidence": list(document_refs[key])}
+            for key, item in requirements.items()
+        },
+        "incomplete_options": sorted(inputs.extraction.incomplete_options),
+        "deterministic_findings": [asdict(item) for item in findings],
+        "visible_answers": visible_answers,
+        "environment": environment,
+        "evidence": {key: value.model_dump(mode="json") if isinstance(value, Evidence) else value
+                     for key, value in evidence.items()},
+    }
+
+
+def _unknown_variant_finding(assignment, document_refs):
     """Create a Not confirmed finding when the exact equipment version is unknown."""
-    prefixes = tuple(f"doc:{member}:" for member in assignment.members)
-    refs = tuple(ref for ref in evidence if ref.startswith(prefixes))
+    refs = tuple(ref for member in assignment.members for ref in document_refs[member])
     return Finding(assignment.requirement_id, "uncertain", "not_confirmed",
                    "The exact equipment version is not known.", refs, "python")
 
 
-def _limit_variant_option(finding, pending, requirements, evidence):
+def _limit_variant_option(finding, pending, requirements, document_refs):
     """Prevent conclusive findings for requirements that depend on an unknown equipment version."""
     assignment = pending.get(finding.requirement_id)
     if assignment is None:
@@ -136,7 +144,7 @@ def _limit_variant_option(finding, pending, requirements, evidence):
     if finding.status == "compatible":
         members = tuple(item for item in members if item.alternative_option == finding.compatible_option)
     if any(item.models for item in members) and finding.status != "not_confirmed":
-        return _unknown_variant_finding(assignment, evidence)
+        return _unknown_variant_finding(assignment, document_refs)
     return finding
 
 
@@ -145,6 +153,7 @@ def _index(extracted_requirements):
     groups = defaultdict(list)
     requirements = {}
     evidence = {}
+    document_refs = {}
     group_names = {item.alternative_group for item in extracted_requirements}
     assignments = {}
     for index, item in enumerate(extracted_requirements, 1):
@@ -152,13 +161,15 @@ def _index(extracted_requirements):
         while key in group_names:
             key = f"_{key}"
         requirements[key] = item
-        evidence.update({f"doc:{key}:{i}": quote for i, quote in enumerate(item.evidence)})
+        refs = tuple(f"doc:{key}:{i}" for i in range(len(item.evidence)))
+        document_refs[key] = refs
+        evidence.update(zip(refs, item.evidence))
         if item.alternative_group is None:
             assignments[key] = Assignment(key, (key,))
         else:
             groups[item.alternative_group].append(key)
     assignments.update({key: Assignment(key, tuple(members), key) for key, members in groups.items()})
-    return requirements, assignments, evidence
+    return requirements, assignments, evidence, document_refs
 
 
 def _prepare_reporting_data(inputs, requirements, assignments, evidence, answers, environment,
@@ -196,7 +207,7 @@ def _prepare_reporting_data(inputs, requirements, assignments, evidence, answers
     )
 
 
-def _prepare_trace(inputs, requirements, assignments, evidence, findings, originals):
+def _prepare_trace(inputs, requirements, assignments, evidence, findings, originals, document_refs):
     """Collect and preserve assessment data for internal traceability."""
     excluded = tuple(finding for finding in findings if finding.applicability == "not_applicable")
     traced_ids = {finding.requirement_id for finding in (*excluded, *originals)}
@@ -207,9 +218,9 @@ def _prepare_trace(inputs, requirements, assignments, evidence, findings, origin
     }
     traced_requirements.update(key for item in traced_assignments.values() for key in item.members)
     refs = dict.fromkeys(ref for finding in (*excluded, *originals) for ref in finding.evidence)
-    for key, item in requirements.items():
+    for key, references in document_refs.items():
         if key in traced_requirements:
-            refs.update(dict.fromkeys(f"doc:{key}:{i}" for i in range(len(item.evidence))))
+            refs.update(dict.fromkeys(references))
     trace_evidence = {ref: evidence[ref] for ref in refs}
     source_ids = {item.document_id for item in trace_evidence.values() if isinstance(item, Evidence)}
     return AssessmentTrace(

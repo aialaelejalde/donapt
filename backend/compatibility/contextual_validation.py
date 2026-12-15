@@ -1,7 +1,4 @@
-"""
-Validate contextual evaluations and contradictions, handle missing
-or invalid results and update the affected deterministic evaluations.
-"""
+"""Validate contextual evaluations and revisions of deterministic findings."""
 
 
 from collections import defaultdict
@@ -21,36 +18,37 @@ def unconfirmed_finding(assignment):
     )
 
 
-def validate_response(raw, pending, deterministic, requirements, evidence, incomplete):
+def validate_response(
+    raw, pending, deterministic, requirements, evidence, incomplete, document_refs,
+) -> tuple[tuple[Finding, ...], tuple[ContextualDiagnostic, ...], tuple[Finding, ...], bool]:
     """Review each section independently so a bad section cannot erase a valid one."""
     diagnostics = []
     response = raw if isinstance(raw, dict) else {}
     if response.keys() - {"evaluations", "deterministic_revisions"}:
         diagnostics.append(ContextualDiagnostic("response", None, "Unexpected response fields"))
 
+    documentary = {key: set(refs) for key, refs in document_refs.items()}
+    known = _known_conditions(evidence)
     findings = _validate_evaluations(
         response.get("evaluations"), pending, requirements, evidence, incomplete, diagnostics,
+        documentary, known,
     )
-    corrected, originals, unidentified = _validate_revisions(
+    corrected, originals, notes_review_incomplete = _validate_revisions(
         response.get("deterministic_revisions"), deterministic, requirements, evidence, diagnostics,
+        documentary, known,
     )
-    return (*findings, *corrected), tuple(diagnostics), originals, unidentified
+    return (*findings, *corrected), tuple(diagnostics), originals, notes_review_incomplete
 
 
-def _validate_evaluations(rows, pending, requirements, evidence, incomplete, diagnostics):
+def _validate_evaluations(rows, pending, requirements, evidence, incomplete, diagnostics, documentary, known):
     if not isinstance(rows, list):
         diagnostics.append(ContextualDiagnostic("evaluations", None, "Expected an evaluations list"))
         return tuple(unconfirmed_finding(assignment) for assignment in pending.values())
 
-    documentary = {
-        key: {f"doc:{key}:{index}" for index in range(len(item.evidence))}
-        for key, item in requirements.items()
-    }
     conflict_groups = defaultdict(list)
     for key, item in requirements.items():
         if item.conflict_group is not None:
             conflict_groups[item.conflict_group].append(key)
-    known = _known_conditions(evidence)
     accepted = defaultdict(list)
     rejected = set()
     for row in rows:
@@ -90,11 +88,7 @@ def _check_evaluation(item, assignment, requirements, documentary, conflict_grou
         for key in conflict_groups[member.conflict_group]
     }
     assignment_documents = set().union(*(documentary[key] for key in assignment.members))
-    refs = set(item.evidence)
-    if not refs <= evidence.keys():
-        raise ValueError("Unknown evidence reference")
-    if assignment_documents and not refs & assignment_documents:
-        raise ValueError("Missing documentary evidence for the assignment")
+    refs = _check_evidence(item, evidence, assignment_documents)
     _check_state(item)
     if conflict_members and item.applicability != "not_applicable" and item.status != "compatible":
         if any(not refs & documentary[key] for key in conflict_members):
@@ -144,6 +138,17 @@ def _check_evaluation(item, assignment, requirements, documentary, conflict_grou
             raise ValueError("Not all alternatives have evidence of a mandatory requirement that can be assessed")
 
 
+def _check_evidence(item, evidence, documentary, notes=None):
+    refs = set(item.evidence)
+    if not refs <= evidence.keys():
+        raise ValueError("Unknown evidence reference")
+    if notes is not None and not refs & notes:
+        raise ValueError("Missing evidence from additional information")
+    if documentary and not refs & documentary:
+        raise ValueError("Missing documentary evidence for the assignment")
+    return refs
+
+
 def _check_state(item):
     if item.applicability == "not_applicable" and (item.status is not None or not item.evidence):
         raise ValueError("Non-applicable evaluation needs evidence and no status")
@@ -163,7 +168,7 @@ def _known_conditions(evidence):
     }
 
 
-def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics):
+def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics, document_refs, known):
     notes = NOTE_REFS & evidence.keys()
     section = "deterministic_revisions"
     if not isinstance(rows, list):
@@ -176,8 +181,7 @@ def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics
 
     accepted = defaultdict(list)
     affected = set()
-    unidentified = False
-    known = _known_conditions(evidence)
+    notes_review_incomplete = False
     for row in rows:
         key = _reference_id(row)
         try:
@@ -191,14 +195,8 @@ def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics
                 diagnostics.append(ContextualDiagnostic(section, key, "Undocumented requirements cannot be revised"))
                 continue
             original = deterministic[key]
-            refs = set(item.evidence)
-            if not refs <= evidence.keys():
-                raise ValueError("Unknown evidence reference")
-            if not refs & notes:
-                raise ValueError("Missing evidence from additional information")
-            documentary = {f"doc:{key}:{i}" for i in range(len(requirement.evidence))} if requirement else set()
-            if documentary and not refs & documentary:
-                raise ValueError("Missing documentary evidence for the assignment")
+            documentary = document_refs.get(key)
+            refs = _check_evidence(item, evidence, documentary, notes)
             _check_state(item)
             mandatory = requirement is not None and requirement.obligation == "required"
             if item.status == "incompatible" and (not mandatory or not refs & known):
@@ -213,7 +211,7 @@ def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics
             if key in deterministic:
                 affected.add(key)
             else:
-                unidentified = True
+                notes_review_incomplete = True
             continue
         accepted[key].append(item)
 
@@ -232,7 +230,6 @@ def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics
             findings.append(replace(
                 original, status="not_confirmed",
                 reason="A possible conflict with the additional information could not be checked for this finding.",
-                evaluated_by="gpt",
             ))
             continue
         item = revisions[0]
@@ -241,7 +238,7 @@ def _validate_revisions(rows, deterministic, requirements, evidence, diagnostics
             evidence=tuple(dict.fromkeys(ref for revision in revisions for ref in revision.evidence)),
             evaluated_by="gpt",
         ))
-    return tuple(findings), tuple(originals), unidentified
+    return tuple(findings), tuple(originals), notes_review_incomplete
 
 
 def _reference_id(row):
