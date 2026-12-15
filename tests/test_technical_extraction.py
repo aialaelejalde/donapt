@@ -1039,13 +1039,14 @@ def test_document_urls_follow_assigned_ids_without_entering_model_requests(extra
     def write_report(request):
         assert first not in request["input"] and second not in request["input"]
         predefined_names = json.loads(request["input"])["predefined_public_names"]
-        rows = {
-            finding.requirement_id: {
+        rows = [
+            {
+                "finding_ids": [finding.requirement_id],
                 "name": None if finding.requirement_id in predefined_names else "Supply voltage",
                 "equipment_requirements": "Example requirement.", "assessment": "Example finding.",
             }
             for finding in reporting_data.findings
-        }
+        ]
         wording = {
             "equipment_description": None, "assessment_summary": "Example summary.",
             "findings": rows, "recommended_actions": [],

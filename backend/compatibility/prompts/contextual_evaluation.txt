@@ -85,6 +85,29 @@ Distinguish reported equipment functionality from compliance with maintenance, i
 
 Distinguish geographic estimates from actual facility measurements. Do not infer indoor conditions from outdoor environmental data.
 
+## Environmental conditions
+
+Apply the following rules to applicable mandatory or recommended environmental requirements, respecting the rules for applicability, conditions, alternatives and documentary conflicts.
+
+For operating temperature and relative humidity, compare the full estimated outdoor range with the documented operating limits. Respect units, tolerances and inclusive or exclusive limits. Evaluate temperature and humidity control separately.
+
+- If the entire outdoor range is within the documented limits and indoor control is reported, assign Compatible.
+- If the entire outdoor range is within the documented limits and indoor control is absent or unknown, assign Not confirmed.
+- If any part of the outdoor range falls outside the documented limits and indoor control is reported, assign Not confirmed.
+- If any part of the outdoor range falls outside the documented limits and indoor control is absent or unknown, assign Potential risk.
+
+If sufficient reported information about actual indoor operating conditions is available, evaluate it using the general compatibility criteria.
+
+For operating altitude, compare the estimated altitude with the documented limits.
+
+- If the altitude meets the documented limits, assign Compatible.
+- If the altitude exceeds a mandatory limit, assign Incompatible.
+- If the altitude exceeds a recommended limit, assign Potential risk.
+
+If the environmental information needed for a comparison is unavailable and no sufficient alternative information is provided, assign Not confirmed.
+
+Include the relevant environmental values, documented limits, comparison results and reported indoor control in the assessment reason whenever available. Cite the corresponding environmental and user information evidence identifiers.
+
 ## Deterministic assessments
 
 Review deterministic evaluations only when at least one additional information field contains information. Otherwise, return an empty deterministic_revisions list.

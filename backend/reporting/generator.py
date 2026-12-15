@@ -60,10 +60,13 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
         raise ValueError("This assessment has no report.")
 
     names = _public_names(data)
-    ordered_ids = tuple(finding.requirement_id for finding in data.findings)
-    finding_ids = set(ordered_ids)
-    if len(ordered_ids) != len(finding_ids):
+    statuses = {finding.requirement_id: finding.status for finding in data.findings}
+    if len(statuses) != len(data.findings):
         raise ValueError("The assessment contains duplicate public finding IDs.")
+    categories = {
+        key: next(category for category in CATEGORIES if category in data.categories[key])
+        for key in statuses
+    }
     try:
         instructions = _PROMPT.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -75,12 +78,12 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
         "reasoning": {"effort": REPORTING_REASONING_EFFORT},
         "instructions": instructions,
         "input": json.dumps(
-            {"reporting_data": reporting_input, "predefined_public_names": names},
+            {"reporting_data": reporting_input, "predefined_public_names": names, "public_categories": categories},
             default=_serialize_evidence, ensure_ascii=False, allow_nan=False,
         ),
         "text": {"format": {
             "type": "json_schema", "name": "report_generation", "strict": True,
-            "schema": report_wording_schema(ordered_ids, names),
+            "schema": report_wording_schema(tuple(statuses)),
         }},
         "max_output_tokens": REPORTING_OUTPUT_TOKENS,
         "truncation": "disabled",
@@ -96,10 +99,10 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
             if response.get("incomplete_details"):
                 raise ValueError("Incomplete report wording.")
             wording = ReportWording.model_validate(openai.read_output_json(output, reject_duplicate_keys=True))
-            _validate_wording(wording, finding_ids, names)
+            _validate_wording(wording, categories, statuses, names)
         except (ValueError, RuntimeError, OSError):
             continue
-        return _compose(data, assessment_date, names, wording)
+        return _compose(data, assessment_date, categories, statuses, names, wording)
     raise ReportGenerationError("The report wording could not be generated.")
 
 
@@ -125,34 +128,41 @@ def _public_names(data: ReportingData) -> dict[str, str]:
     return names
 
 
-def _validate_wording(wording: ReportWording, finding_ids: set[str], names: dict[str, str]) -> None:
+def _validate_wording(wording: ReportWording, categories: dict, statuses: dict, names: dict[str, str]) -> None:
     """Validate the structure and completeness of the generated report content."""
-    if wording.findings.keys() != finding_ids:
+    ids = [key for row in wording.findings for key in row.finding_ids]
+    if len(ids) != len(statuses) or set(ids) != statuses.keys():
         raise ValueError("Invalid report finding IDs.")
-    if any((row.name is None) != (key in names) for key, row in wording.findings.items()):
-        raise ValueError("Invalid report finding name.")
+    for row in wording.findings:
+        if not row.finding_ids:
+            raise ValueError("Report entry has no finding IDs.")
+        if len({(categories[key], statuses[key]) for key in row.finding_ids}) != 1:
+            raise ValueError("Report entry mixes categories or statuses.")
+        predefined = len(row.finding_ids) == 1 and row.finding_ids[0] in names
+        if (row.name is None) != predefined:
+            raise ValueError("Invalid report finding name.")
     if any(value is not None and value.strip() == "null"
-           for value in (wording.equipment_description, *(row.name for row in wording.findings.values()))):
+           for value in (wording.equipment_description, *(row.name for row in wording.findings))):
         raise ValueError("Use JSON null instead of the string 'null'.")
     if len({action.strip() for action in wording.recommended_actions}) != len(wording.recommended_actions):
         raise ValueError("Duplicate recommended actions.")
 
 
 def _compose(
-    data: ReportingData, assessment_date: date, names: dict[str, str], wording: ReportWording,
+    data: ReportingData, assessment_date: date, categories: dict, statuses: dict,
+    names: dict[str, str], wording: ReportWording,
 ) -> AssessmentReport:
     """Combine assessment results and generated content into the final report."""
-    rows = wording.findings
+    positions = {key: index for index, key in enumerate(statuses)}
+    rows = sorted(wording.findings, key=lambda row: min(positions[key] for key in row.finding_ids))
     grouped: dict[str, list[ReportFinding]] = {category: [] for category in CATEGORIES}
     for status, label in _STATUS_LABELS.items():
-        for finding in data.findings:
-            if finding.status != status:
+        for row in rows:
+            key = row.finding_ids[0]
+            if statuses[key] != status:
                 continue
-            key = finding.requirement_id
-            category = next(category for category in CATEGORIES if category in data.categories[key])
-            row = rows[key]
-            grouped[category].append(ReportFinding(
-                names[key] if key in names else cast(str, row.name),
+            grouped[categories[key]].append(ReportFinding(
+                names[key] if row.name is None else row.name,
                 label, row.equipment_requirements, row.assessment,
             ))
 

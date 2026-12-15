@@ -140,14 +140,15 @@ def integrated_backend(monkeypatch, extraction_stage):
         response = {
             "equipment_description": None,
             "assessment_summary": "Review the equipment and facility before donation.",
-            "findings": {
-                row["requirement_id"]: {
+            "findings": [
+                {
+                    "finding_ids": [row["requirement_id"]],
                     "name": None if row["requirement_id"] in names else "Equipment requirement",
                     "equipment_requirements": "Follow the manual.",
                     "assessment": "Check the facility supply.",
                 }
                 for row in data["reporting_data"]["findings"]
-            },
+            ],
             "recommended_actions": [],
         }
         return {"status": "completed", "output": [
@@ -1878,11 +1879,12 @@ def _journey_transport(_adapter, request, **_kwargs):
                 data = {
                     "equipment_description": None,
                     "assessment_summary": "Check the facility supply before donation.",
-                    "findings": {
-                        key: {"name": None if key in report_input["predefined_public_names"] else "Supply check",
+                    "findings": [
+                        {"finding_ids": [key],
+                         "name": None if key in report_input["predefined_public_names"] else "Supply check",
                               "equipment_requirements": "Follow the manual.", "assessment": "Verify the supply."}
-                        for key in payload["text"]["format"]["schema"]["properties"]["findings"]["required"]
-                    },
+                        for key in report_input["public_categories"]
+                    ],
                     "recommended_actions": [],
                 }
             else:

@@ -1,7 +1,4 @@
-"""
-Builds the complete assessment report by organizing equipment
-information, compatibility results, recommendations and sources.
-"""
+"""Defines the structure of the assessment report and its generated content."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -9,7 +6,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from backend.integrations.openai import strict_object
 from backend.technical_extraction.schema import Nonblank
 
 REPORT_NOTICE = (
@@ -26,7 +22,7 @@ ReportOutcome = Literal[
 
 @dataclass(frozen=True)
 class ReportFinding:
-    """Represents an individual compatibility finding in the final report."""
+    """Represent one or more compatibility findings in the final report."""
 
     name: str
     status: str
@@ -70,10 +66,11 @@ class AssessmentReport:
 
 
 class FindingWording(BaseModel):
-    """Defines the content generated for an individual compatibility finding."""
+    """Define the generated content for one or more compatibility findings."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
+    finding_ids: list[str]
     name: Nonblank | None
     equipment_requirements: Nonblank
     assessment: Nonblank
@@ -86,31 +83,13 @@ class ReportWording(BaseModel):
 
     equipment_description: Nonblank | None
     assessment_summary: Nonblank
-    findings: dict[str, FindingWording]
+    findings: list[FindingWording]
     recommended_actions: list[Nonblank]
 
 
-def report_wording_schema(finding_ids: tuple[str, ...], predefined_names: dict[str, str]) -> dict:
-    """Build a report-specific JSON schema with the required finding IDs and name types."""
+def report_wording_schema(finding_ids: tuple[str, ...]) -> dict:
+    """Build the JSON schema and include valid finding IDs within the schema limits."""
     schema = ReportWording.model_json_schema()
-    row_properties = schema["$defs"]["FindingWording"]["properties"]
-    row_kinds = {key: "PredefinedName" if key in predefined_names else "GeneratedName" for key in finding_ids}
-    definitions = {
-        kind: strict_object(row_properties | {"name": {"type": name_type}})
-        for kind, name_type in (("PredefinedName", "null"), ("GeneratedName", "string"))
-        if kind in row_kinds.values()
-    }
-    schema["properties"]["findings"] = strict_object({
-        key: {"$ref": f"#/$defs/{kind}"} for key, kind in row_kinds.items()
-    })
-    if definitions:
-        schema["$defs"] = definitions
-    else:
-        del schema["$defs"]
-
-    objects = (schema, schema["properties"]["findings"], *definitions.values())
-    property_count = sum(len(item["properties"]) for item in objects)
-    string_length = sum(len(key) for item in objects for key in item["properties"]) + sum(map(len, definitions))
-    if property_count > 5000 or string_length > 120_000:
-        raise ValueError("Report schema exceeds the Structured Outputs size limits.")
+    if 0 < len(finding_ids) <= 1000 and sum(map(len, finding_ids)) <= 15_000:
+        schema["$defs"]["FindingWording"]["properties"]["finding_ids"]["items"]["enum"] = list(finding_ids)
     return schema

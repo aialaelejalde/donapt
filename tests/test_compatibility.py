@@ -691,6 +691,144 @@ def test_humidity_point_and_relative_tolerances(unit, status):
     assert get(assess(request)).status == status
 
 
+@pytest.mark.parametrize(("parameter", "unit", "field", "control_field"), [
+    ("operating_temperature", "\u00b0C", "outdoor_temperature_c", "indoor_temperature_control"),
+    ("operating_humidity", "%", "outdoor_humidity_pct", "indoor_humidity_control"),
+])
+@pytest.mark.parametrize(("outdoor", "control", "expected"), [
+    ((10, 30), "yes", "compatible"),
+    ((10, 30), "no", "not_confirmed"),
+    ((9, 30), "yes", "not_confirmed"),
+    ((9, 30), "no", "potential_risk"),
+    ((10, 30), "unknown", "not_confirmed"),
+    ((9, 30), "unknown", "potential_risk"),
+])
+@pytest.mark.parametrize("subject", [None, "Optional measurement module"])
+def test_environmental_range_rules_and_component_evidence(
+    monkeypatch, parameter, unit, field, control_field, outdoor, control, expected, subject,
+):
+    record = requirement(parameter, {
+        "type": "range", "min": {"value": 10, "unit": unit, "inclusive": True},
+        "max": {"value": 30, "unit": unit, "inclusive": True},
+    }, category="environmental_conditions", subject=subject)
+    environment = EnvironmentalData(locality_id="bilbao", provenance={}, **{field: outdoor})
+    request = replace(inputs([record], **{control_field: control}), locality_id="bilbao", environment=environment)
+    geographic_ref, control_ref = f"geo:{field}", f"form:{control_field}"
+    expected_refs = ("doc:R1:0", geographic_ref, control_ref)
+    dispatched = []
+
+    def generate(_operation, _timeout, payload, _request_timeout):
+        context = json.loads(payload["input"])
+        dispatched.append(context)
+        assert payload["instructions"] == contextual_evaluation._PROMPT.read_text(encoding="utf-8")
+        assert context["requirements"]["R1"]["subject"] == subject
+        assert context["environment"][field] == geographic_ref
+        assert context["visible_answers"][control_field] == control_ref
+        assert context["evidence"][geographic_ref] == list(outdoor)
+        assert context["evidence"][control_ref] == control
+        reply = response(context)
+        reply["evaluations"][0].update(status=expected, evidence=expected_refs)
+        return {"status": "completed", "output": [{
+            "type": "message", "content": [{"type": "output_text", "text": json.dumps(reply)}],
+        }]}
+
+    monkeypatch.setattr(contextual_evaluation, "count_input_tokens", lambda _: 100)
+    monkeypatch.setattr(contextual_evaluation, "run_timed", generate)
+    result = assess(request)
+    finding = get(result)
+    assert len(dispatched) == int(subject is not None)
+    assert finding.evaluated_by == ("gpt" if subject else "python")
+    assert finding.status == expected
+    assert finding.evidence == expected_refs
+    assert result.reporting_data.environment == environment
+    assert result.reporting_data.evidence[geographic_ref] == outdoor
+    assert result.reporting_data.evidence[control_ref] == control
+
+
+@pytest.mark.parametrize(("estimate", "inclusive", "obligation", "expected"), [
+    (1000, True, "required", "compatible"),
+    (1000, False, "required", "incompatible"),
+    (1001, True, "recommended", "potential_risk"),
+    (None, True, "required", "not_confirmed"),
+])
+@pytest.mark.parametrize("subject", [None, "Optional measurement module"])
+def test_environmental_altitude_boundaries(monkeypatch, estimate, inclusive, obligation, expected, subject):
+    record = requirement("operating_altitude", {
+        "type": "range", "min": None, "max": {"value": 1000, "unit": "m", "inclusive": inclusive},
+    }, category="environmental_conditions", obligation=obligation, subject=subject)
+    environment = EnvironmentalData(locality_id="bilbao", altitude_m=estimate, provenance={})
+    request = replace(inputs([record]), locality_id="bilbao", environment=environment)
+
+    def contextual(context):
+        reply = response(context)
+        refs = ["doc:R1:0"]
+        if estimate is None:
+            assert "altitude_m" not in context["environment"]
+            assert "geo:altitude_m" not in context["evidence"]
+        else:
+            assert context["environment"]["altitude_m"] == "geo:altitude_m"
+            assert context["evidence"]["geo:altitude_m"] == estimate
+            refs.append("geo:altitude_m")
+        reply["evaluations"][0].update(status=expected, evidence=refs)
+        return reply
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    result = assess(request)
+    assert get(result).status == expected
+    assert get(result).evaluated_by == ("gpt" if subject else "python")
+    assert ("geo:altitude_m" in result.reporting_data.evidence) == (estimate is not None)
+
+
+@pytest.mark.parametrize("locality", [None, "elsewhere"])
+def test_component_has_no_geographic_evidence_without_matching_location(monkeypatch, locality):
+    record = requirement("operating_humidity", {
+        "type": "range", "min": None, "max": {"value": 95, "unit": "%", "inclusive": True},
+    }, category="environmental_conditions", subject="Optional measurement module")
+    environment = None if locality is None else EnvironmentalData(
+        locality_id=locality, outdoor_humidity_pct=(28, 100), provenance={},
+    )
+
+    def contextual(context):
+        assert context["environment"] is None
+        assert not any(key.startswith("geo:") for key in context["evidence"])
+        return response(context)
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    result = assess(replace(inputs([record]), locality_id="bilbao", environment=environment))
+    assert get(result).status == "not_confirmed"
+    assert result.reporting_data.environment is None
+    assert not any(key.startswith("geo:") for key in result.reporting_data.evidence)
+
+
+@pytest.mark.parametrize(("applicability", "status", "notes"), [
+    ("uncertain", "not_confirmed", "The optional module may be used."),
+    ("not_applicable", None, "The optional module is absent and will not be used."),
+])
+def test_component_humidity_respects_applicability(monkeypatch, applicability, status, notes):
+    record = requirement("operating_humidity", {
+        "type": "range", "min": None, "max": {"value": 95, "unit": "%", "inclusive": True},
+    }, category="environmental_conditions", subject="Optional module", conditions=["When the module is used"])
+    environment = EnvironmentalData(locality_id="bilbao", outdoor_humidity_pct=(28, 100), provenance={})
+
+    def contextual(context):
+        assert context["requirements"]["R1"]["conditions"] == ["When the module is used"]
+        assert context["evidence"]["geo:outdoor_humidity_pct"] == (28, 100)
+        reply = response(context)
+        reply["evaluations"][0].update(applicability=applicability, status=status,
+                                       evidence=["doc:R1:0", "form:equipment_notes"])
+        return reply
+
+    monkeypatch.setattr(contextual_evaluation, "evaluate", contextual)
+    request = replace(inputs([record], indoor_humidity_control="no", equipment_notes=notes),
+                      locality_id="bilbao", environment=environment)
+    result = assess(request)
+    assert not result.diagnostics
+    if applicability == "not_applicable":
+        assert "R1" not in result.reporting_data.assignments
+    else:
+        assert get(result).status == "not_confirmed"
+
+
 @pytest.mark.parametrize(("condition", "status"), [
     ("new", "compatible"), ("used_functional", "compatible"),
     ("used_with_faults_or_nonfunctional", "potential_risk"),

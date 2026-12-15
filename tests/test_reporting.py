@@ -13,6 +13,7 @@ import pytest
 
 from backend.compatibility import contextual_evaluation
 from backend.compatibility.assessment import assess
+from backend.compatibility.schema import EnvironmentalData
 from backend.integrations import openai
 from backend.integrations.temporary_process import SafeWorkerError
 from backend.reporting import generator
@@ -66,12 +67,12 @@ def wording():
     return {
         "equipment_description": None,
         "assessment_summary": "The reported frequency is outside the required range.",
-        "findings": {
-            key: {"name": name, "assessment": "Example assessment.",
+        "findings": [
+            {"finding_ids": [key], "name": name, "assessment": "Example assessment.",
              "equipment_requirements": "Example requirement."}
             for key, name in (("R5", "Grounded socket"), ("G1", "Cleaning options"), ("R3", None),
                               ("reported_condition", None))
-        },
+        ],
         "recommended_actions": ["Check the electricity supply.", "Do not sterilize the device."],
     }
 
@@ -95,20 +96,23 @@ def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data,
     assert request["instructions"] == generator._PROMPT.read_text(encoding="utf-8")
     assert request["text"]["format"]["strict"]
     schema = request["text"]["format"]["schema"]
-    dynamic = schema["properties"]["findings"]
-    assert set(dynamic["required"]) == set(dynamic["properties"]) == set(wording["findings"])
-    assert not dynamic["additionalProperties"]
-    for key, entry in dynamic["properties"].items():
-        row = schema["$defs"][entry["$ref"].split("/")[-1]]
-        assert set(row["required"]) == set(row["properties"]) == {"name", "equipment_requirements", "assessment"}
-        assert not row["additionalProperties"]
-        assert row["properties"]["name"] == {"type": "null" if wording["findings"][key]["name"] is None else "string"}
+    entries = schema["properties"]["findings"]
+    assert entries["type"] == "array"
+    row = schema["$defs"][entries["items"]["$ref"].split("/")[-1]]
+    assert set(row["required"]) == set(row["properties"]) == {
+        "finding_ids", "name", "equipment_requirements", "assessment",
+    }
+    assert not row["additionalProperties"]
+    assert set(row["properties"]["finding_ids"]["items"]["enum"]) == {
+        entry["finding_ids"][0] for entry in wording["findings"]
+    }
     payload = json.loads(request["input"])
     assert set(payload["reporting_data"]) == set(asdict(reporting_data)) - {"document_urls"}
     assert all(url not in request["input"] for _, url in reporting_data.document_urls)
     assert payload["predefined_public_names"] == {
         "R3": "Supply frequency", "reported_condition": "Reported equipment condition",
     }
+    assert payload["public_categories"]["G1"] == "cleaning_and_reprocessing"
     assert [row["requirement_id"] for row in payload["reporting_data"]["mandatory_warnings"]] == ["R4"]
     assert [source.document_id for source in reporting_data.sources] == ["D1", "D2"]
     assert "doc:R2:0" not in reporting_data.evidence
@@ -129,8 +133,109 @@ def test_generate_report_preserves_engine_decisions(monkeypatch, reporting_data,
     assert [source.title for source in report.sources] == ["Technical manual"]
 
 
+def test_grouped_entry_uses_engine_category_status_and_earliest_position(monkeypatch, reporting_data, wording):
+    template = next(finding for finding in reporting_data.findings if finding.requirement_id == "R5")
+    data = replace(
+        reporting_data,
+        findings=(replace(template, requirement_id="earlier"), replace(template, requirement_id="intervening"),
+                  *reporting_data.findings),
+        categories=reporting_data.categories | {
+            "earlier": ("power_supply",), "intervening": ("power_supply",),
+        },
+    )
+    grouped = wording["findings"][0]
+    grouped.update(finding_ids=["R5", "earlier"], name="Power connection")
+    wording["findings"].insert(0, grouped | {"finding_ids": ["intervening"], "name": None})
+    assert generator._public_names(data)["intervening"] == "Reported equipment condition"
+    invalid = _reply(wording)
+    invalid_text = invalid["output"][0]["content"][0]
+    invalid_text["text"] = invalid_text["text"].replace('"name": "Power connection"', '"name": null')
+    create = Mock(side_effect=[invalid, _reply(wording)])
+    monkeypatch.setattr(generator.openai, "create_response", create)
+
+    report = generator.generate_report(data, ASSESSMENT_DATE)
+
+    assert create.call_count == 2
+    assert report.outcome == data.outcome
+    assert [(row.name, row.status) for row in report.categories[0].findings] == [
+        ("Supply frequency", "Incompatible"), ("Power connection", "Not confirmed"),
+        ("Reported equipment condition", "Not confirmed"),
+    ]
+
+
+def test_empty_public_findings_accept_an_empty_list(monkeypatch, reporting_data, wording):
+    wording["findings"] = []
+    monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
+    assert generator.generate_report(replace(reporting_data, findings=()), ASSESSMENT_DATE).categories == ()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_environmental_comparisons_reach_their_report_findings(monkeypatch, available):
+    records = [
+        requirement(parameter, {
+            "type": "range", "min": None, "max": {"value": limit, "unit": unit, "inclusive": True},
+        }, category="environmental_conditions")
+        for parameter, limit, unit in (
+            ("operating_temperature", 40, "\u00b0C"), ("operating_humidity", 95, "%"), ("operating_altitude", 100, "m"),
+        )
+    ]
+    values = {"outdoor_temperature_c": (2, 35.2), "outdoor_humidity_pct": (28, 100), "altitude_m": 20}
+    environment = EnvironmentalData(locality_id="bilbao", provenance={}, **values) if available else None
+    data = assess(replace(inputs(records, indoor_temperature_control="unknown", indoor_humidity_control="no"),
+                          locality_id="bilbao", environment=environment)).reporting_data
+    comparisons = {
+        "R1": "Outdoor temperature was 2 to 35.2 C, within the limit. Indoor control is unknown.",
+        "R2": "Outdoor humidity was 28 to 100%, outside the limit. There is no indoor humidity control.",
+        "R3": "Estimated altitude was 20 m, within the limit.",
+    }
+
+    def generate(payload):
+        body = json.loads(payload["input"])
+        assert payload["instructions"] == generator._PROMPT.read_text(encoding="utf-8")
+        report_data = body["reporting_data"]
+        rows = {row["requirement_id"]: row for row in report_data["findings"]}
+        for key, field in zip(comparisons, values):
+            reference = f"geo:{field}"
+            if available:
+                value = values[field]
+                expected = list(value) if isinstance(value, tuple) else value
+                assert report_data["environment"][field] == report_data["evidence"][reference] == expected
+                assert reference in rows[key]["evidence"]
+            else:
+                assert report_data["environment"] is None
+                assert reference not in report_data["evidence"]
+                assert reference not in rows[key]["evidence"]
+        assert report_data["answers"]["indoor_humidity_control"] == "no"
+        assert report_data["answers"]["indoor_temperature_control"] == "unknown"
+        return _reply({
+            "equipment_description": None, "assessment_summary": "Review the operating conditions.",
+            "findings": [
+                {"finding_ids": [key], "name": None, "equipment_requirements": "Follow the operating limits.",
+                 "assessment": comparisons.get(key, row["reason"]) if available else row["reason"]}
+                for key, row in rows.items()
+            ],
+            "recommended_actions": [],
+        })
+
+    monkeypatch.setattr(generator.openai, "create_response", generate)
+    report = generator.generate_report(data, ASSESSMENT_DATE)
+    environmental = next(group for group in report.categories if group.name == "Environmental conditions")
+    statuses = {row.name: row.status for row in environmental.findings}
+    assert statuses == {
+        "Operating temperature": "Not confirmed",
+        "Operating relative humidity": "Potential risk" if available else "Not confirmed",
+        "Operating altitude": "Compatible" if available else "Not confirmed",
+    }
+    _, pdf = generate_pdf(report)
+    with pymupdf.open(stream=pdf) as document:
+        contents = " ".join(" ".join(page.get_text().split()) for page in document)
+    for comparison in comparisons.values():
+        assert (comparison in contents) == available
+
+
 @pytest.mark.parametrize("defect", [
-    "missing_field", "extra_field", "missing_finding", "legacy_array", "unexpected_id",
+    "missing_field", "extra_field", "missing_finding", "legacy_object", "unexpected_id",
+    "duplicate_across", "duplicate_within", "empty_entry", "mixed_category", "mixed_status",
     "predefined_named", "missing_dynamic_name", "blank_text", "wrong_type", "string_null", "duplicate_action",
 ])
 def test_retries_structurally_invalid_wording(monkeypatch, reporting_data, wording, defect):
@@ -139,19 +244,29 @@ def test_retries_structurally_invalid_wording(monkeypatch, reporting_data, wordi
     if defect == "missing_field":
         wording.pop("equipment_description")
     elif defect == "extra_field":
-        findings["R5"]["status"] = "Compatible"
+        findings[0]["status"] = "Compatible"
     elif defect == "missing_finding":
-        findings.pop("R5")
-    elif defect == "legacy_array":
-        wording["findings"] = [{"id": key, **row} for key, row in findings.items()]
+        findings.pop(0)
+    elif defect == "legacy_object":
+        wording["findings"] = {row["finding_ids"][0]: row for row in findings}
     elif defect == "unexpected_id":
-        findings["R4"] = findings.pop("R5")
+        findings[0]["finding_ids"] = ["R4"]
+    elif defect == "duplicate_across":
+        findings.append(findings[0].copy())
+    elif defect == "duplicate_within":
+        findings[0]["finding_ids"].append("R5")
+    elif defect == "empty_entry":
+        findings.append(findings[0] | {"finding_ids": []})
+    elif defect == "mixed_category":
+        findings[0]["finding_ids"].extend(findings.pop(1)["finding_ids"])
+    elif defect == "mixed_status":
+        findings[0]["finding_ids"].extend(findings.pop(2)["finding_ids"])
     elif defect == "predefined_named":
-        findings["R3"]["name"] = "Another name"
+        findings[2]["name"] = "Another name"
     elif defect == "missing_dynamic_name":
-        findings["G1"]["name"] = None
+        findings[1]["name"] = None
     elif defect == "blank_text":
-        findings["R5"]["assessment"] = "  "
+        findings[0]["assessment"] = "  "
     elif defect == "wrong_type":
         wording["assessment_summary"] = 42
     elif defect == "string_null":
@@ -180,14 +295,11 @@ def test_api_failure_is_bounded(monkeypatch, reporting_data, wording, recover):
 
 
 @pytest.mark.parametrize("key", ['"equipment_description": null', '"assessment": "Example assessment."',
-                                  '"R5": {'])
+                                  '"finding_ids": ["R5"]'])
 def test_duplicate_json_keys_retry_only_for_reporting(monkeypatch, reporting_data, wording, key):
     duplicate = _reply(wording)
     message = duplicate["output"][0]["content"][0]
-    if key == '"R5": {':
-        message["text"] = message["text"].replace(key, '"R5": {}, "R5": {', 1)
-    else:
-        message["text"] = message["text"].replace(key, f"{key}, {key}", 1)
+    message["text"] = message["text"].replace(key, f"{key}, {key}", 1)
     assert openai.read_output_json(duplicate["output"]) == wording
 
     create = Mock(side_effect=[duplicate, _reply(wording)])
@@ -202,11 +314,11 @@ def test_fully_favorable_report_omits_empty_sections(monkeypatch):
     wording = {
         "equipment_description": None,
         "assessment_summary": "No incompatibilities were found in the checks performed.",
-        "findings": {
-            finding.requirement_id: {"name": None,
+        "findings": [
+            {"finding_ids": [finding.requirement_id], "name": None,
              "equipment_requirements": "See the assessed conditions.", "assessment": finding.reason}
             for finding in data.findings
-        },
+        ],
         "recommended_actions": [],
     }
     monkeypatch.setattr(generator.openai, "create_response", Mock(return_value=_reply(wording)))
