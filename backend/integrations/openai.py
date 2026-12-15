@@ -23,6 +23,11 @@ from backend.settings import (
 
 OPENAI_URL = "https://api.openai.com/v1/responses"
 OPENAI_TOKEN_COUNT_URL = f"{OPENAI_URL}/input_tokens"
+_TOKEN_COUNT_FIELDS = frozenset({
+    "access_programs", "conversation", "input", "instructions", "model",
+    "parallel_tool_calls", "personality", "previous_response_id", "reasoning",
+    "text", "tool_choice", "tools", "truncation",
+})
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -43,8 +48,8 @@ def create_response(payload: dict, timeout: float = OPENAI_REQUEST_TIMEOUT) -> d
 
 
 def count_input_tokens(payload: dict) -> int:
-    """Count input tokens using the OpenAI API."""
-    body = {key: value for key, value in payload.items() if key not in {"store", "stream", "max_output_tokens"}}
+    """Count input tokens using the parameters accepted by the token counting API."""
+    body = {key: value for key, value in payload.items() if key in _TOKEN_COUNT_FIELDS}
     started = monotonic()
     verified = None
     try:
@@ -93,6 +98,9 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
                 verify=True,
                 proxies={},
             ) as response:
+                check_cancelled()
+                if monotonic() >= deadline:
+                    raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout")
                 if not 200 <= response.status_code < 300:
                     raise OpenAIRequestError(
                         f"OpenAI API returned HTTP {response.status_code}.", "provider_http_error",
@@ -113,11 +121,13 @@ def _post(url: str, payload: dict, timeout: float) -> dict:
 
                 body = bytearray()
                 for chunk in response.iter_content(chunk_size=16_384):
+                    check_cancelled()
                     if monotonic() >= deadline:
                         raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout")
                     if len(body) + len(chunk) > OPENAI_MAX_RESPONSE_BYTES:
                         raise SafeWorkerError("OpenAI response is too large.")
                     body.extend(chunk)
+                check_cancelled()
                 if monotonic() >= deadline:
                     raise OpenAIRequestError("OpenAI request timed out.", "provider_timeout")
 

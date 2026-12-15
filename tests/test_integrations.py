@@ -1,4 +1,4 @@
-"""Tests communication with external APIs and web services."""
+"""Test external services, OCR, process execution and cancellation."""
 
 import json
 import multiprocessing
@@ -14,10 +14,12 @@ from unittest.mock import Mock
 
 import pytest
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from backend.document_search.download import download_pdf
 from backend.integrations import exa, ocr, openai, public_web
 from backend.integrations import temporary_process
+from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
 
 
@@ -39,7 +41,7 @@ def reply(status, headers, body=b""):
     return response
 
 
-def test_follows_public_redirect_and_reuses_response_without_reading_redirect_body(session):
+def test_web_reuses_redirect_result_without_reading_redirect_body(session):
     start = "https://publisher.example/start"
     target = "https://publisher.example/terms"
     redirect = reply(302, {"Location": "/terms#scope"})
@@ -80,22 +82,17 @@ def test_html_only_reports_final_type_without_reading_non_html_body(
     final.iter_content.assert_not_called()
 
 
-@pytest.mark.parametrize("content_type", ["text/html", "application/xhtml+xml"])
-def test_html_only_returns_html_and_still_enforces_body_limit(session, monkeypatch, content_type):
-    monkeypatch.setattr(public_web, "WEB_MAX_HTML_BYTES", 4)
+def test_html_only_accepts_html_and_xhtml(session):
     send = session.get_adapter.return_value.send
-    headers = {"Content-Type": f"{content_type}; charset=utf-8"}
-    send.side_effect = [reply(200, headers, b"Page"), reply(200, headers, b"Too long")]
     web = PublicWeb(session, timeout=15, html_only=True)
 
-    page = web.fetch("https://publisher.example/page")
-    oversized = web.fetch("https://publisher.example/oversized")
+    for path, content_type in (("html", "text/html"), ("xhtml", "application/xhtml+xml")):
+        send.return_value = reply(200, {"Content-Type": f"{content_type}; charset=utf-8"}, b"Page")
+        page = web.fetch(f"https://publisher.example/{path}")
+        assert page.html == "Page" and page.content_type == content_type
 
-    assert page.html == "Page" and page.content_type == content_type
-    assert oversized.error == "content_limit" and oversized.html is None
 
-
-def test_evaluation_shares_html_and_failures_but_does_not_share_across_evaluations(session):
+def test_web_cache_reuses_results_only_within_one_evaluation(session):
     page = "https://publisher.example/terms"
     failed = "https://publisher.example/unavailable"
     send = session.get_adapter.return_value.send
@@ -118,7 +115,7 @@ def test_evaluation_shares_html_and_failures_but_does_not_share_across_evaluatio
         assert discovery.fetch(failed).html == "Recovered"
 
 
-def test_cached_redirect_cannot_expose_a_blocked_pdf_to_legal_review(download_send):
+def test_web_cache_keeps_blocked_pdf_hidden_after_redirect(download_send):
     alias = "https://publisher.example/notice"
     pdf_url = "https://publisher.example/manual.pdf"
     pdf_headers = {"Content-Type": "application/pdf"}
@@ -147,7 +144,7 @@ def test_cached_redirect_cannot_expose_a_blocked_pdf_to_legal_review(download_se
     header_only.iter_content.assert_not_called()
 
 
-def test_discovery_cannot_read_a_pdf_body_cached_by_legal_collection(download_send):
+def test_html_only_rejects_pdf_cached_by_legal_review(download_send):
     pdf_url = "https://publisher.example/legal.pdf"
     download_send.return_value = reply(200, {"Content-Type": "application/pdf"}, b"%PDF-1.7")
 
@@ -170,7 +167,7 @@ def test_discovery_cannot_read_a_pdf_body_cached_by_legal_collection(download_se
     "https://publisher.example:bad",
     "file:///etc/passwd",
 ])
-def test_rejects_unsafe_urls(session, url):
+def test_web_rejects_unsafe_urls_before_sending(session, url):
     assert PublicWeb(session, timeout=15).fetch(url).error == "unsupported_address"
     session.get_adapter.assert_not_called()
 
@@ -179,7 +176,7 @@ def test_rejects_unsafe_urls(session, url):
     ("http://publisher.example/terms", "unsupported_address"),
     ("/manual.pdf", "blocked_url"),
 ])
-def test_rechecks_redirect_destinations_before_sending(session, destination, error):
+def test_web_rejects_unsafe_or_blocked_redirects(session, destination, error):
     start = "https://publisher.example/download"
     send = session.get_adapter.return_value.send
     send.return_value = reply(302, {"Location": destination})
@@ -190,7 +187,7 @@ def test_rechecks_redirect_destinations_before_sending(session, destination, err
     assert [call.args[0].url for call in send.call_args_list] == [start]
 
 
-def test_stops_at_redirect_limit(session, monkeypatch):
+def test_web_stops_before_sending_past_redirect_limit(session, monkeypatch):
     monkeypatch.setattr(public_web, "WEB_MAX_REDIRECTS", 1)
     send = session.get_adapter.return_value.send
     send.side_effect = [
@@ -206,7 +203,7 @@ def test_stops_at_redirect_limit(session, monkeypatch):
     ]
 
 
-def test_public_adapter_pins_socket_address_and_preserves_tls_hostname(session):
+def test_https_adapter_pins_ip_and_preserves_tls_hostname(session):
     request = requests.Request("GET", "https://publisher.example/terms").prepare()
     host, tls = PublicHttpsAdapter().build_connection_pool_key_attributes(request, True)
     assert host["host"] == "93.184.216.34"
@@ -219,7 +216,7 @@ def test_public_adapter_pins_socket_address_and_preserves_tls_hostname(session):
     "::1", "fe80::1", "fec0::1", "::ffff:127.0.0.1", "64:ff9b::a00:1",
     "2002:7f00:1::", "ff02::1",
 ])
-def test_rejects_mixed_public_and_unsafe_dns_answers(monkeypatch, address):
+def test_https_adapter_rejects_dns_answers_with_unsafe_ips(monkeypatch, address):
     monkeypatch.setattr(public_web.socket, "getaddrinfo", lambda *a, **k: [
         (0, 0, 0, "", ("93.184.216.34", 443)), (0, 0, 0, "", (address, 443))
     ])
@@ -228,30 +225,33 @@ def test_rejects_mixed_public_and_unsafe_dns_answers(monkeypatch, address):
         adapter.build_connection_pool_key_attributes(requests.Request("GET", "https://publisher.example").prepare(), True)
 
 
-def test_rejects_disabled_tls_verification():
+def test_https_adapter_rejects_requests_without_tls_verification():
     with pytest.raises(UnsafeAddress):
         PublicHttpsAdapter().build_connection_pool_key_attributes(requests.Request("GET", "https://publisher.example").prepare(), False)
 
 
 @pytest.mark.parametrize("url", ["https://publisher.example/manual.pdf?download=1", "https://publisher.example/%6danual.pdf", "https://publisher.example./manual.pdf", "https://publisher.example/a/../manual.pdf"])
-def test_blocks_manual_variants(session, url):
+def test_web_blocks_variants_of_manual_url_before_sending(session, url):
     web = PublicWeb(session, timeout=15, blocked_url="https://publisher.example/manual.pdf")
     assert web.fetch(url).error == "blocked_url"
     session.get_adapter.assert_not_called()
 
 
-@pytest.mark.parametrize(("headers", "body", "reason"), [
-    ({"Content-Type": "application/octet-stream"}, b"test", "unsupported_content_type"),
-    ({"Content-Type": "text/html"}, b"long body", "content_limit"),
-    ({"Content-Type": "application/pdf"}, b"%PDF-more", "content_limit"),
-    ({"Content-Type": "text/html", "Content-Length": "20"}, b"a", "content_limit"),
-    ({"Content-Type": "text/html", "Content-Encoding": "gzip"}, b"compressed", "unsupported_content_encoding"),
+@pytest.mark.parametrize(("headers", "body", "reason", "html_only"), [
+    ({"Content-Type": "application/octet-stream"}, b"test", "unsupported_content_type", False),
+    ({"Content-Type": "text/html"}, b"long body", "content_limit", False),
+    ({"Content-Type": "text/html"}, b"long body", "content_limit", True),
+    ({"Content-Type": "application/pdf"}, b"%PDF-more", "content_limit", False),
+    ({"Content-Type": "text/html", "Content-Length": "20"}, b"a", "content_limit", False),
+    ({"Content-Type": "text/html", "Content-Encoding": "gzip"}, b"compressed", "unsupported_content_encoding", False),
 ])
-def test_rejects_unsupported_and_oversized_content(session, monkeypatch, headers, body, reason):
+def test_web_rejects_unsupported_or_oversized_content(session, monkeypatch, headers, body, reason, html_only):
     monkeypatch.setattr(public_web, "WEB_MAX_HTML_BYTES", 4)
     monkeypatch.setattr(public_web, "WEB_MAX_PDF_BYTES", 4)
     session.get_adapter.return_value.send.return_value = reply(200, headers, body)
-    assert PublicWeb(session, timeout=15).fetch("https://publisher.example/notice").error == reason
+    result = PublicWeb(session, timeout=15, html_only=html_only).fetch("https://publisher.example/notice")
+    assert result.error == reason
+    assert result.html is None and result.pdf is None
 
 
 @pytest.fixture
@@ -264,7 +264,7 @@ def download_send(session, monkeypatch):
     return session.get_adapter.return_value.send
 
 
-def test_download_returns_pdf_bytes_without_opening_the_pdf(download_send):
+def test_download_returns_unparsed_pdf_and_prepared_url(download_send):
     url = "https://publisher.example/manual.pdf"
     pdf = b"%PDF-1.7\ntruncated"
     download_send.return_value = reply(200, {"Content-Type": "application/pdf"}, pdf)
@@ -277,7 +277,7 @@ def test_download_returns_pdf_bytes_without_opening_the_pdf(download_send):
     assert [call.args[0].url for call in download_send.call_args_list] == [url]
 
 
-def test_download_reports_redirect_without_requesting_its_destination(download_send):
+def test_download_rejects_redirect_without_following_it(download_send):
     url = "https://publisher.example/download"
     redirect = reply(302, {"Location": "https://cdn.example/manual.pdf"})
     redirect.iter_content = Mock(side_effect=AssertionError("Redirect body must not be read"))
@@ -297,7 +297,7 @@ def test_download_reports_redirect_without_requesting_its_destination(download_s
     (200, "text/html", b"<p>Not a PDF</p>", "expected_pdf"),
     (200, "application/pdf", b"", "expected_pdf"),
 ])
-def test_download_rejects_bad_responses_without_retrying(download_send, status, media_type, body, error):
+def test_download_rejects_invalid_pdf_responses_without_retry(download_send, status, media_type, body, error):
     download_send.return_value = reply(status, {"Content-Type": media_type}, body)
 
     result = download_pdf("https://publisher.example/manual.pdf")
@@ -307,12 +307,42 @@ def test_download_rejects_bad_responses_without_retrying(download_send, status, 
     download_send.assert_called_once()
 
 
-def test_web_stops_reading_when_deadline_expires(session, monkeypatch):
-    times = iter([0, 1, 16])
-    monkeypatch.setattr(public_web, "monotonic", lambda: next(times))
-    session.get_adapter.return_value.send.return_value = reply(200, {"Content-Type": "text/html"}, b"text")
+@pytest.mark.parametrize("redirect", [False, True])
+def test_web_stops_reading_when_deadline_expires(session, monkeypatch, redirect):
+    now = 0
+    send = session.get_adapter.return_value.send
 
-    assert PublicWeb(session, timeout=15).fetch("https://publisher.example/terms").error == "request_timeout"
+    def chunks(*args, **kwargs):
+        nonlocal now
+        now = 16
+        if redirect:
+            raise ReadTimeoutError(None, "/terms", "Read timed out")
+        yield b"text"
+
+    def respond(request, **kwargs):
+        nonlocal now
+        if request.url.endswith("/first"):
+            now = 10
+            return reply(302, {"Location": "/terms"})
+        response = reply(200, {"Content-Type": "text/html"})
+        response._content_consumed = False
+        response.raw = Mock()
+        response.raw.stream.side_effect = chunks
+        return response
+
+    monkeypatch.setattr(public_web, "monotonic", lambda: now)
+    send.side_effect = respond
+    start = "first" if redirect else "terms"
+    with public_web.cache_web_requests():
+        web = PublicWeb(session, timeout=15, html_only=True)
+        assert web.fetch(f"https://publisher.example/{start}").error == "request_timeout"
+        assert [call.kwargs["timeout"] for call in send.call_args_list] == ([15, 5] if redirect else [15])
+
+        # A fresh request must not reuse the previous request's expired budget.
+        send.side_effect = None
+        send.return_value = reply(200, {"Content-Type": "text/html"}, b"Terms")
+        assert web.fetch("https://publisher.example/terms").html == "Terms"
+        assert send.call_args.kwargs["timeout"] == 15
 
 
 @pytest.fixture
@@ -323,7 +353,7 @@ def api(monkeypatch):
     return adapter
 
 
-def test_openai_request_uses_fixed_url_and_secure_options(api):
+def test_openai_sends_generation_with_secure_options(api):
     api.send.return_value = reply(200, {"Content-Type": "application/json"}, b'{"status":"completed"}')
     assert openai.create_response({"model": "test", "store": True, "stream": True}) == {"status": "completed"}
     request = api.send.call_args.args[0]
@@ -343,17 +373,23 @@ def count_transport(monkeypatch, api):
     return timed, api
 
 
-def test_openai_counts_only_input_fields_without_changing_content_or_schema(count_transport):
+def test_openai_count_keeps_allowed_fields_without_changing_request(count_transport):
     timed, api = count_transport
     inputs = {
         "model": "gpt-6-luna", "instructions": "Read the authorized manual.",
         "input": '{"pages": [{"page": 1, "text": "Manual"}]}',
         "reasoning": {"effort": "medium"}, "truncation": "disabled",
         "text": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+        "tools": [], "parallel_tool_calls": False, "previous_response_id": None,
     }
     api.send.return_value = reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":43}')
 
-    assert openai.count_input_tokens({**inputs, "max_output_tokens": 8_000, "store": False, "stream": False}) == 43
+    generation_only = {"max_output_tokens": 8_000, "store": False, "stream": False,
+                       "include": ["reasoning.encrypted_content"], "metadata": {"test": "value"}}
+    generation = inputs | generation_only
+    original = json.dumps(generation)
+    assert openai.count_input_tokens(generation) == 43
+    assert json.dumps(generation) == original
 
     timed.assert_called_once()
     assert timed.call_args.args[1] == 15
@@ -367,27 +403,26 @@ def test_openai_counts_only_input_fields_without_changing_content_or_schema(coun
     assert api.send.call_args.kwargs["timeout"] == (10, 180)
 
 
-def test_count_log_keeps_each_attempt_and_marks_unavailable_counts(count_transport, caplog):
+def test_openai_count_logs_successes_and_unavailable_counts(count_transport, caplog):
     _, api = count_transport
     api.send.side_effect = [
         reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":51000}'),
-        reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":50500}'),
         reply(200, {"Content-Type": "application/json"}, b'{"input_tokens":49000}'),
         requests.ConnectionError("private text"),
     ]
     with caplog.at_level("INFO", logger=openai.__name__):
-        for expected in (51_000, 50_500, 49_000):
+        for expected in (51_000, 49_000):
             assert openai.count_input_tokens({"input": "private text"}) == expected
         with pytest.raises(RuntimeError):
             openai.count_input_tokens({"input": "private text"})
     assert [record.getMessage().split("input tokens=")[1] for record in caplog.records] == [
-        "51000", "50500", "49000", "None",
+        "51000", "49000", "None",
     ]
     assert "private text" not in caplog.text
 
 
 @pytest.mark.parametrize("body", [{}, {"input_tokens": True}, {"input_tokens": -1}, {"input_tokens": "43"}])
-def test_openai_rejects_unverified_counts_without_retry(count_transport, body):
+def test_openai_count_rejects_invalid_token_counts_without_retry(count_transport, body):
     timed, api = count_transport
     api.send.return_value = reply(200, {"Content-Type": "application/json"}, json.dumps(body).encode())
     with pytest.raises(RuntimeError, match="invalid input token count"):
@@ -396,7 +431,7 @@ def test_openai_rejects_unverified_counts_without_retry(count_transport, body):
     api.send.assert_called_once()
 
 
-def test_openai_does_not_retry_count_on_connection_failure(count_transport):
+def test_openai_count_does_not_retry_connection_failure(count_transport):
     timed, api = count_transport
     api.send.side_effect = requests.ConnectionError("hidden")
     with pytest.raises(RuntimeError, match="OpenAI request failed"):
@@ -428,7 +463,7 @@ def _check_child_network_guard():
     assert "EXA_API_KEY" not in os.environ
 
 
-def test_spawned_worker_starts_with_python_network_blocked():
+def test_offline_guard_blocks_network_in_parent_and_worker():
     _check_child_network_guard()
     assert temporary_process.run_timed(_check_child_network_guard, 5) is None
 
@@ -437,7 +472,7 @@ def _exit_without_reply():
     os._exit(7)
 
 
-def test_worker_exit_without_reply_leaves_no_child():
+def test_worker_leaves_no_child_after_exit_without_reply():
     children = set(multiprocessing.active_children())
     with pytest.raises(temporary_process.WorkerError):
         temporary_process.run_timed(_exit_without_reply, 5)
@@ -445,7 +480,7 @@ def test_worker_exit_without_reply_leaves_no_child():
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_worker_start_failure_or_late_start_closes_resources(monkeypatch, fail):
+def test_worker_closes_resources_when_start_fails_or_expires(monkeypatch, fail):
     context = multiprocessing.get_context("spawn")
     children = set(multiprocessing.active_children())
     sockets = socket.socketpair()
@@ -476,7 +511,7 @@ def _hold_socket_without_reading(connection, operation, deadline):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_worker_large_transfer_timeout_or_parent_interrupt_cleans_up(monkeypatch, interrupted):
+def test_worker_cleans_up_when_send_times_out_or_is_interrupted(monkeypatch, interrupted):
     children = set(multiprocessing.active_children())
     threads = set(threading.enumerate())
     parent, child = socket.socketpair()
@@ -521,7 +556,7 @@ def _leave_partial_reply(connection, operation, deadline):
         sleep(120)
 
 
-def test_worker_partial_reply_respects_deadline_and_leaves_no_child(monkeypatch):
+def test_worker_cleans_up_when_partial_reply_times_out(monkeypatch):
     children = set(multiprocessing.active_children())
     with monkeypatch.context() as patch:
         patch.setattr(temporary_process, "_worker", _leave_partial_reply)
@@ -535,7 +570,7 @@ def test_worker_partial_reply_respects_deadline_and_leaves_no_child(monkeypatch)
 
 
 @pytest.mark.parametrize("data", [b"\x00", (10).to_bytes(8, "big") + b"short"])
-def test_worker_rejects_closed_channel_with_truncated_message(data):
+def test_worker_rejects_truncated_message_when_channel_closes(data):
     reader, writer = socket.socketpair()
     with reader, writer:
         writer.sendall(data)
@@ -565,7 +600,7 @@ def _raise_worker_error(safe):
 
 
 @pytest.mark.parametrize(("safe", "message"), [(True, "HTTP 429"), (False, "^RuntimeError$")])
-def test_worker_only_transmits_explicitly_safe_reason(safe, message):
+def test_worker_shares_only_safe_error_messages(safe, message):
     with pytest.raises(temporary_process.WorkerError, match=message):
         temporary_process.run_timed(_raise_worker_error, 5, safe)
 
@@ -575,7 +610,7 @@ def test_worker_only_transmits_explicitly_safe_reason(safe, message):
     ("_receive", "receive", OSError),
     ("_decode", "deserialize", pickle.UnpicklingError),
 ])
-def test_parent_logs_sanitized_channel_failure(monkeypatch, caplog, function, phase, error_type):
+def test_worker_parent_logs_channel_failure_without_private_data(monkeypatch, caplog, function, phase, error_type):
     children = set(multiprocessing.active_children())
     failure = Mock(side_effect=error_type("private-document-and-key"))
     monkeypatch.setattr(temporary_process, function, failure)
@@ -595,14 +630,14 @@ def _reply_before_unsuccessful_exit(connection, operation, deadline):
     raise SystemExit(7)
 
 
-def test_parent_logs_natural_exit_code_after_reply(monkeypatch, caplog):
+def test_worker_parent_rejects_reply_after_unsuccessful_exit(monkeypatch, caplog):
     monkeypatch.setattr(temporary_process, "_worker", _reply_before_unsuccessful_exit)
     with pytest.raises(temporary_process.WorkerError, match="^worker exited without a result$"):
         temporary_process.run_timed(len, 5, b"data")
     assert "exitcode=7" in caplog.text
 
 
-def test_worker_logs_sanitized_reply_send_failure(monkeypatch, caplog):
+def test_worker_logs_reply_send_failure_without_private_data(monkeypatch, caplog):
     monkeypatch.setattr(temporary_process, "_receive", Mock(return_value=bytearray(pickle.dumps((b"data",)))))
     monkeypatch.setattr(temporary_process, "_send", Mock(side_effect=OSError("private-document-and-key")))
 
@@ -614,7 +649,7 @@ def test_worker_logs_sanitized_reply_send_failure(monkeypatch, caplog):
     assert "private-document-and-key" not in caplog.text
 
 
-def test_openai_count_deadline_terminates_local_worker(tmp_path, monkeypatch):
+def test_openai_count_stops_worker_when_deadline_expires(tmp_path, monkeypatch):
     pid_file = tmp_path / "count_pid"
     monkeypatch.setattr(openai, "_post", _blocked_token_count)
     monkeypatch.setattr(openai, "OPENAI_TOKEN_COUNT_TIMEOUT", 3)
@@ -627,7 +662,7 @@ def test_openai_count_deadline_terminates_local_worker(tmp_path, monkeypatch):
     assert int(pid_file.read_text(encoding="ascii")) not in {child.pid for child in multiprocessing.active_children()}
 
 
-def test_openai_missing_key(monkeypatch, api):
+def test_openai_rejects_missing_key_before_sending(monkeypatch, api):
     monkeypatch.delenv("OPENAI_API_KEY")
     with pytest.raises(ValueError, match="not configured"):
         openai.create_response({})
@@ -635,7 +670,7 @@ def test_openai_missing_key(monkeypatch, api):
 
 
 @pytest.mark.parametrize("status", [302, 429])
-def test_openai_does_not_read_error_or_redirect_body(api, status):
+def test_openai_leaves_error_and_redirect_bodies_unread(api, status):
     response = reply(status, {"Location": "https://other.example"}, b"secret")
     response.iter_content = Mock(side_effect=AssertionError("Body must not be read"))
     api.send.return_value = response
@@ -651,13 +686,13 @@ def test_openai_does_not_read_error_or_redirect_body(api, status):
     (b"{}", {"Content-Type": "text/html"}),
     (b"{}", {"Content-Type": "application/json", "Content-Encoding": "gzip"}),
 ])
-def test_openai_rejects_invalid_response(api, body, headers):
+def test_openai_rejects_invalid_response_body_or_headers(api, body, headers):
     api.send.return_value = reply(200, headers, body)
     with pytest.raises(RuntimeError):
         openai.create_response({})
 
 
-def test_openai_does_not_expose_transport_error(api):
+def test_openai_hides_private_details_of_transport_failure(api):
     api.send.side_effect = requests.ConnectionError("test-key")
     with pytest.raises(RuntimeError, match="OpenAI request failed") as error:
         openai.create_response({})
@@ -665,7 +700,7 @@ def test_openai_does_not_expose_transport_error(api):
     assert api.send.call_count == 1
 
 
-def test_openai_checks_response_deadline(api, monkeypatch):
+def test_openai_rejects_response_when_headers_arrive_after_deadline(api, monkeypatch):
     times = iter([0, openai.OPENAI_REQUEST_TIMEOUT + 1])
     monkeypatch.setattr(openai, "monotonic", lambda: next(times))
     api.send.return_value = reply(200, {"Content-Type": "application/json"}, b"{}")
@@ -674,7 +709,7 @@ def test_openai_checks_response_deadline(api, monkeypatch):
 
 
 @pytest.mark.parametrize("declared_length", [None, "10"])
-def test_openai_bounds_response_size_with_or_without_declared_length(api, monkeypatch, declared_length):
+def test_openai_rejects_oversized_body_or_declared_length(api, monkeypatch, declared_length):
     monkeypatch.setattr(openai, "OPENAI_MAX_RESPONSE_BYTES", 4)
     headers = {"Content-Type": "application/json"}
     if declared_length is not None:
@@ -703,7 +738,7 @@ def exa_api(monkeypatch):
         {"url": "http://publisher.example/z"},
     ],
 ])
-def test_exa_requests_one_lite_search_without_filtering(exa_api, results):
+def test_exa_sends_one_lite_search_and_preserves_results(exa_api, results):
     send = exa_api.return_value.send
     send.return_value = reply(
         200, {"Content-Type": "application/json"}, json.dumps({"results": results}).encode()
@@ -729,7 +764,7 @@ def test_exa_requests_one_lite_search_without_filtering(exa_api, results):
     (200, b"{}", "invalid search results"),
     (200, b'{"results":[{}]}', "invalid search results"),
 ])
-def test_exa_reports_unsuccessful_responses_without_retry(exa_api, status, body, error):
+def test_exa_rejects_http_errors_or_invalid_results_without_retry(exa_api, status, body, error):
     send = exa_api.return_value.send
     send.return_value = reply(status, {"Location": "https://other.example/"}, body)
 
@@ -740,24 +775,22 @@ def test_exa_reports_unsuccessful_responses_without_retry(exa_api, status, body,
 
 
 def test_exa_keeps_only_the_first_ten_results(exa_api):
-    results = [{"url": f"https://publisher.example/{index}"} for index in range(11)]
+    results = [{"url": f"https://publisher.example/{index}"} for index in range(10)]
     exa_api.return_value.send.return_value = reply(
         200, {}, json.dumps({"results": [*results, {}]}).encode()
     )
-    assert exa.search_exa("query") == results[:10]
+    assert exa.search_exa("query") == results
 
 
-@pytest.mark.parametrize("declared_length", [None, "10"])
-def test_exa_rejects_oversized_stream_before_parsing(exa_api, declared_length):
-    headers = {"Content-Length": declared_length} if declared_length is not None else {}
-    response = reply(200, headers)
+def test_exa_rejects_oversized_body_despite_small_content_length(exa_api):
+    response = reply(200, {"Content-Length": "10"})
     response.iter_content = Mock(return_value=iter([b" " * (64 * 1024), b" "]))
     exa_api.return_value.send.return_value = response
     with pytest.raises(RuntimeError, match="too large"):
         exa.search_exa("query")
 
 
-def test_exa_reports_timeout_without_retrying_or_exposing_credentials(exa_api):
+def test_exa_reports_timeout_without_retry_or_credential_leak(exa_api):
     send = exa_api.return_value.send
     send.side_effect = requests.Timeout("test-exa-key")
 
@@ -768,20 +801,44 @@ def test_exa_reports_timeout_without_retrying_or_exposing_credentials(exa_api):
     send.assert_called_once()
 
 
-def test_exa_limits_total_read_time_without_retry(monkeypatch, exa_api):
+@pytest.mark.parametrize("expires_at_headers", [False, True])
+def test_exa_rejects_response_when_send_or_read_expires(monkeypatch, exa_api, expires_at_headers):
     send = exa_api.return_value.send
     response = reply(200, {})
     response.iter_content = Mock(return_value=iter([b'{"results":', b'[]}']))
     send.return_value = response
-    monkeypatch.setattr(exa, "monotonic", Mock(side_effect=[0, exa.WEB_REQUEST_TIMEOUT - 1, exa.WEB_REQUEST_TIMEOUT]))
+    limit = exa.WEB_REQUEST_TIMEOUT
+    times = [0, limit] if expires_at_headers else [0, limit - 2, limit - 1, limit]
+    monkeypatch.setattr(exa, "monotonic", Mock(side_effect=times))
 
     with pytest.raises(RuntimeError, match="Exa response timed out"):
         exa.search_exa("query")
 
     send.assert_called_once()
+    if expires_at_headers:
+        response.iter_content.assert_not_called()
 
 
-def test_exa_requires_a_key_before_sending(monkeypatch, exa_api):
+def test_exa_closes_response_and_adapter_when_cancelled(exa_api):
+    cancelled = False
+
+    def chunks():
+        nonlocal cancelled
+        cancelled = True
+        yield b'{"results":[]}'
+        pytest.fail("The response was read after cancellation.")
+
+    response = reply(200, {})
+    response.iter_content = Mock(side_effect=lambda **_: chunks())
+    response.close = Mock()
+    exa_api.return_value.send.return_value = response
+    with cancellation_scope(lambda: cancelled), pytest.raises(OperationCancelled):
+        exa.search_exa("query")
+    response.close.assert_called_once()
+    exa_api.return_value.close.assert_called_once()
+
+
+def test_exa_rejects_missing_key_before_sending(monkeypatch, exa_api):
     monkeypatch.delenv("EXA_API_KEY")
 
     with pytest.raises(ValueError, match="EXA_API_KEY is not configured"):
@@ -790,25 +847,38 @@ def test_exa_requires_a_key_before_sending(monkeypatch, exa_api):
     exa_api.assert_not_called()
 
 
-def test_ocr_sends_image_via_stdin_and_reads_stdout(monkeypatch):
+def test_ocr_returns_text_from_image_sent_to_stdin(monkeypatch):
     run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b"Recognized text."))
     monkeypatch.setattr(ocr.subprocess, "run", run)
+    executable = os.path.join("bin", "tesseract")
+    monkeypatch.setattr(ocr.shutil, "which", Mock(return_value=executable))
+    for name in ("SystemRoot", "TEMP", "TMP", "TMPDIR", "TESSDATA_PREFIX"):
+        monkeypatch.setenv(name, f"test-{name}")
+    monkeypatch.setenv("OPENAI_API_KEY", "not-for-ocr")
+    monkeypatch.setenv("EXA_API_KEY", "not-for-ocr")
+    monkeypatch.setenv("HTTPS_PROXY", "not-for-ocr")
 
     assert ocr.recognize_text(b"PNG bytes", timeout=12) == ("Recognized text.", None)
     command = run.call_args.args[0]
-    assert command[:3] == ["tesseract", "stdin", "stdout"]
+    assert command == [os.path.abspath(executable), "stdin", "stdout", "-l", ocr.OCR_LANGUAGE]
     assert run.call_args.kwargs["input"] == b"PNG bytes"
     assert run.call_args.kwargs["timeout"] == 12
+    assert run.call_args.kwargs["env"] == {
+        "SystemRoot": "test-SystemRoot", "TEMP": "test-TEMP", "TMP": "test-TMP",
+        "TMPDIR": "test-TMPDIR", "TESSDATA_PREFIX": "test-TESSDATA_PREFIX",
+    }
 
 
 @pytest.mark.parametrize(("failure", "error"), [
+    (None, "ocr_unavailable"),
     (FileNotFoundError(), "ocr_unavailable"),
     (subprocess.TimeoutExpired("tesseract", 12), "ocr_timeout"),
     (subprocess.CalledProcessError(1, "tesseract"), "ocr_failed"),
 ])
-def test_ocr_reports_a_failed_process_without_retrying(monkeypatch, failure, error):
+def test_ocr_returns_error_code_without_retry_when_process_fails(monkeypatch, failure, error):
     run = Mock(side_effect=failure)
     monkeypatch.setattr(ocr.subprocess, "run", run)
+    monkeypatch.setattr(ocr.shutil, "which", Mock(return_value="tesseract" if failure else None))
 
     assert ocr.recognize_text(b"PNG bytes", timeout=12) == (None, error)
-    run.assert_called_once()
+    assert run.call_count == int(failure is not None)

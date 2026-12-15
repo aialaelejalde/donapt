@@ -21,10 +21,12 @@ from backend.settings import (
 
 
 _LOGGER = logging.getLogger(__name__)
+_WHITE_BLOCK = memoryview(b"\xff" * 65_536).cast("Q")
 
 
 def extract_pdf_pages(pdf: bytes, *, saved_pages: list[dict] | None = None) -> list[dict]:
-    """Return one text result per physical page, recording its origin or failure."""
+    """Extract text from each PDF page and record its source or error. Reuse saved pages from the same PDF in their original order."""
+    check_cancelled()
     pages = []
     ocr_time_left = float(OCR_DOCUMENT_TIMEOUT)
     started = monotonic()
@@ -54,6 +56,7 @@ def extract_pdf_pages(pdf: bytes, *, saved_pages: list[dict] | None = None) -> l
                 native_text = page.get_text("text", sort=False)
             except (RuntimeError, ValueError):
                 native_text = None
+            check_cancelled()
 
             if native_text is not None and native_text.strip() and not _is_corrupt(native_text):
                 result.update(text=_normalize_lines(native_text), origin="native")
@@ -65,17 +68,19 @@ def extract_pdf_pages(pdf: bytes, *, saved_pages: list[dict] | None = None) -> l
             started = monotonic()
             try:
                 pixmap = _render_page(page)
-                if native_text is not None and not native_text.strip():
-                    if pixmap.samples.count(255) == pixmap.width * pixmap.height:
-                        result.update(text="", origin="native")
-                        continue
+                check_cancelled()
+                if native_text is not None and not native_text.strip() and _is_white_image(pixmap):
+                    result.update(text="", origin="native")
+                    continue
 
                 image = pixmap.tobytes("png")
+                check_cancelled()
                 remaining = ocr_time_left - (monotonic() - started)
                 if remaining <= 0:
                     result["error"] = "ocr_document_timeout"
                     continue
                 text, error = recognize_text(image, timeout=min(OCR_PAGE_TIMEOUT, remaining))
+                check_cancelled()
                 if error is not None:
                     result["error"] = error
                 elif not text or not text.strip():
@@ -87,6 +92,18 @@ def extract_pdf_pages(pdf: bytes, *, saved_pages: list[dict] | None = None) -> l
             finally:
                 ocr_time_left -= monotonic() - started
     return pages
+
+
+def _is_white_image(pixmap: pymupdf.Pixmap) -> bool:
+    """Check whether all image pixels are white without copying the image."""
+    samples = pixmap.samples_mv
+    end = len(samples) - len(samples) % _WHITE_BLOCK.itemsize
+    words = samples[:end].cast("Q")
+    tail = samples[end:]
+    return all(
+        words[offset:offset + len(_WHITE_BLOCK)] == _WHITE_BLOCK[:len(words) - offset]
+        for offset in range(0, len(words), len(_WHITE_BLOCK))
+    ) and tail == b"\xff" * len(tail)
 
 
 def _is_corrupt(text: str) -> bool:

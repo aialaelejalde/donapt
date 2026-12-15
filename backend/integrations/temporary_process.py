@@ -44,6 +44,7 @@ def run_timed(operation: Callable[..., _T], timeout: float, *args) -> _T:
         try:
             _remaining(deadline)
             process.start()
+            check_cancelled()
             _remaining(deadline)
             if sys.platform == "win32":
                 reader.close()
@@ -57,6 +58,7 @@ def run_timed(operation: Callable[..., _T], timeout: float, *args) -> _T:
                 _send(parent, args, deadline)
                 phase = "receive"
                 data = _receive(parent, deadline)
+                check_cancelled()
                 phase = "deserialize"
                 reply = _decode(data, deadline)
             except TimeoutError:
@@ -66,6 +68,7 @@ def run_timed(operation: Callable[..., _T], timeout: float, *args) -> _T:
                                 phase, type(error).__name__, process.exitcode)
                 raise WorkerError("worker exited without a result") from None
             process.join(_remaining(deadline))
+            check_cancelled()
             _remaining(deadline)
             if process.is_alive():
                 raise TimeoutError("deadline exceeded")

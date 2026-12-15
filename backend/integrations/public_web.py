@@ -77,21 +77,22 @@ def validated_https_hostname(url: str) -> str:
     for this host are checked separately before connecting.
     """
     _check_url_text(url)
-    parts = urlsplit(url)
-    if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or "%" in parts.hostname
-        or parts.port not in (None, 443)
-    ):
-        raise UnsafeAddress()
     try:
-        parts.hostname.encode("idna")
-    except UnicodeError:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        if (
+            parts.scheme != "https"
+            or not hostname
+            or parts.username is not None
+            or parts.password is not None
+            or "%" in hostname
+            or parts.port not in (None, 443)
+        ):
+            raise UnsafeAddress()
+        hostname.encode("idna")
+    except ValueError:
         raise UnsafeAddress() from None
-    return parts.hostname
+    return hostname
 
 
 def prepare_https_url(url: str) -> str:
@@ -165,11 +166,16 @@ class PublicWeb:
         try:
             validated_https_hostname(url)
             current = page_url(url)
-        except (UnsafeAddress, ValueError):
+        except UnsafeAddress:
             return PageResponse(url, error="unsupported_address")
 
+        deadline = monotonic() + self.timeout
         visited: set[str] = set()
         for hop in range(WEB_MAX_REDIRECTS + 1):
+            check_cancelled()
+            if monotonic() >= deadline:
+                result = PageResponse(current, error="request_timeout")
+                break
             if self._shared_responses is None and current in self._responses:
                 result = self._responses[current]
                 break
@@ -189,7 +195,7 @@ class PublicWeb:
 
                 # Preserve discovery URL keys; downloads report the actual request URL.
                 response_url = current if self._follow_redirects else request.url
-                response = self._get_response(response_url, request)
+                response = self._get_response(response_url, request, deadline)
                 if isinstance(response, PageResponse):
                     result = response if response.url == response_url else replace(response, url=response_url)
                     break
@@ -220,11 +226,11 @@ class PublicWeb:
                 self._responses[address] = result
         return result
 
-    def _get_response(self, url: str, request: requests.PreparedRequest) -> PageResponse | str:
+    def _get_response(self, url: str, request: requests.PreparedRequest, deadline: float) -> PageResponse | str:
         """Return a cached HTTP response or make a new request."""
         cache = self._shared_responses
         if cache is None:
-            return self._request(url, request)
+            return self._request(url, request, deadline)
 
         key = (request.url, False)
         html_key = (request.url, True)
@@ -238,7 +244,9 @@ class PublicWeb:
                 return PageResponse(cached.url, error="unsupported_content_type", content_type="application/pdf")
             return cached
 
-        response = self._request(url, request)
+        response = self._request(url, request, deadline)
+        if isinstance(response, PageResponse) and response.error == "request_timeout" and monotonic() >= deadline:
+            return response
         if (self._html_only and isinstance(response, PageResponse)
                 and response.content_type == "application/pdf"
                 and response.error == "unsupported_content_type"):
@@ -247,15 +255,18 @@ class PublicWeb:
             cache[key] = response
         return response
 
-    def _request(self, url: str, request: requests.PreparedRequest) -> PageResponse | str:
+    def _request(self, url: str, request: requests.PreparedRequest, deadline: float) -> PageResponse | str:
         """Read one response or return its redirect location."""
-        deadline = monotonic() + self.timeout
         adapter = self.session.get_adapter(request.url)
         check_cancelled()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return PageResponse(url, error="request_timeout")
         try:
             with adapter.send(
-                request, stream=True, timeout=self.timeout, verify=True, proxies={}
+                request, stream=True, timeout=remaining, verify=True, proxies={}
             ) as response:
+                check_cancelled()
                 if monotonic() >= deadline:
                     return PageResponse(url, error="request_timeout")
                 if response.is_redirect:
@@ -266,7 +277,12 @@ class PublicWeb:
                 elif self._html_only and content_type not in HTML_CONTENT_TYPES:
                     result = PageResponse(url, error="unsupported_content_type")
                 else:
-                    result = self._read_content(url, response, deadline)
+                    try:
+                        result = self._read_content(url, response, deadline)
+                    except requests.ConnectionError:
+                        if monotonic() >= deadline:
+                            return PageResponse(url, error="request_timeout")
+                        raise
                 return replace(result, content_type=content_type)
         except UnsafeAddress:
             return PageResponse(url, error="unsupported_address")
@@ -303,11 +319,13 @@ class PublicWeb:
 
         body = bytearray()
         for chunk in response.iter_content(chunk_size=16_384):
+            check_cancelled()
             if monotonic() >= deadline:
                 return PageResponse(url, error="request_timeout")
             if len(body) + len(chunk) > limit:
                 return PageResponse(url, error="content_limit")
             body.extend(chunk)
+        check_cancelled()
         if monotonic() >= deadline:
             return PageResponse(url, error="request_timeout")
 

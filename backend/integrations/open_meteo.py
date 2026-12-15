@@ -54,15 +54,20 @@ def _get_json(url: str, params: dict, max_bytes: int) -> dict:
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
             check_cancelled()
             with adapter.send(request, stream=True, timeout=WEB_REQUEST_TIMEOUT, verify=True, proxies={}) as response:
+                check_cancelled()
+                if monotonic() >= deadline:
+                    raise OpenMeteoError("Open-Meteo response timed out.")
                 if not 200 <= response.status_code < 300:
                     raise OpenMeteoError(f"Open-Meteo returned HTTP {response.status_code}.")
                 body = bytearray()
                 for chunk in response.iter_content(chunk_size=16_384):
+                    check_cancelled()
                     if monotonic() >= deadline:
                         raise OpenMeteoError("Open-Meteo response timed out.")
                     if len(body) + len(chunk) > max_bytes:
                         raise OpenMeteoError("Open-Meteo response is too large.")
                     body.extend(chunk)
+                check_cancelled()
                 if monotonic() >= deadline:
                     raise OpenMeteoError("Open-Meteo response timed out.")
         data = json.loads(body)

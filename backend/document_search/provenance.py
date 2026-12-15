@@ -124,7 +124,7 @@ def discover_document_candidates(
             else:
                 try:
                     host = validated_https_hostname(url)
-                except (UnsafeAddress, ValueError):
+                except UnsafeAddress:
                     continue
                 root = urljoin(url, "/")
                 if host not in homepages:

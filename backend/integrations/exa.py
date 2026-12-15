@@ -34,12 +34,14 @@ def search_exa(query: str) -> list[dict]:
         # Send directly through the adapter so redirects are not followed.
         with closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter:
             check_cancelled()
+            deadline = monotonic() + WEB_REQUEST_TIMEOUT
             with adapter.send(
                 request, stream=True, timeout=WEB_REQUEST_TIMEOUT, verify=True, proxies={}
             ) as response:
+                check_cancelled()
                 if not 200 <= response.status_code < 300:
                     raise RuntimeError(f"Exa API returned HTTP {response.status_code}.")
-                data = _read_response(response)
+                data = _read_response(response, deadline)
     except (ValueError, RecursionError):
         raise RuntimeError("Exa returned an invalid response or request.") from None
     except (requests.RequestException, OSError):
@@ -59,16 +61,19 @@ def search_exa(query: str) -> list[dict]:
     return results
 
 
-def _read_response(response: requests.Response) -> object:
-    """Read and parse the Exa response within the configured size and time limits."""
-    deadline = monotonic() + WEB_REQUEST_TIMEOUT
+def _read_response(response: requests.Response, deadline: float) -> object:
+    """Read and parse the response while checking size and time limits."""
+    if monotonic() >= deadline:
+        raise RuntimeError("Exa response timed out.")
     body = bytearray()
     for chunk in response.iter_content(chunk_size=16_384):
+        check_cancelled()
         if monotonic() >= deadline:
             raise RuntimeError("Exa response timed out.")
         if len(body) + len(chunk) > EXA_MAX_RESPONSE_BYTES:
             raise RuntimeError("Exa response is too large.")
         body.extend(chunk)
+    check_cancelled()
     if monotonic() >= deadline:
         raise RuntimeError("Exa response timed out.")
     return json.loads(body)

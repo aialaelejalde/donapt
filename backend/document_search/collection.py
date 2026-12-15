@@ -163,7 +163,7 @@ class DocumentCollection:
             try:
                 validated_https_hostname(candidate.document_url)
                 validated_https_hostname(candidate.source_url)
-            except (UnsafeAddress, ValueError):
+            except UnsafeAddress:
                 _LOGGER.info("Skipping candidate with an invalid document or source URL.")
                 continue
             key = url_deduplication_key(candidate.document_url)

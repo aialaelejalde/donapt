@@ -10,6 +10,7 @@ import pytest
 from backend.integrations import pdf_extraction
 from backend.integrations.openai import OpenAIRequestError
 from backend.integrations.pdf_extraction import extract_pdf_pages
+from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PageResponse
 from backend.legal_review import collector, interpreter
 from backend.legal_review.collector import collect_legal_information
@@ -323,6 +324,36 @@ def test_ocr_scales_large_pages_and_shares_one_document_time_budget(monkeypatch)
     assert renders == [0, 1, 2]
     assert pages[0]["text"] == ""
     assert [page["error"] for page in pages] == [None, None, None, "ocr_document_timeout"]
+
+
+@pytest.mark.parametrize("phase", ["render", "recognize"])
+def test_pdf_cancellation_stops_before_more_work(monkeypatch, phase):
+    with pymupdf.open() as document:
+        for _ in range(2):
+            page = document.new_page()
+            page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        pdf = document.tobytes()
+    cancelled = False
+    render_page = pdf_extraction._render_page
+
+    def render(page):
+        nonlocal cancelled
+        pixmap = render_page(page)
+        cancelled = phase == "render"
+        return pixmap
+
+    def recognize(*args, **kwargs):
+        nonlocal cancelled
+        cancelled = True
+        return "Text", None
+
+    render_mock, recognize_mock = Mock(side_effect=render), Mock(side_effect=recognize)
+    monkeypatch.setattr(pdf_extraction, "_render_page", render_mock)
+    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize_mock)
+    with cancellation_scope(lambda: cancelled), pytest.raises(OperationCancelled):
+        extract_pdf_pages(pdf)
+    render_mock.assert_called_once()
+    assert recognize_mock.call_count == int(phase == "recognize")
 
 
 def test_unsuccessful_ocr_leaves_the_page_unresolved(monkeypatch):

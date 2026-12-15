@@ -191,7 +191,7 @@ def _sources(data: ReportingData) -> tuple[ReportSource, ...]:
     for document_id, url in data.document_urls:
         try:
             validated_https_hostname(url)
-        except (UnsafeAddress, ValueError):
+        except UnsafeAddress:
             continue
         urls.setdefault(document_id, url)
     return tuple(ReportSource(source.title, urls[source.document_id])

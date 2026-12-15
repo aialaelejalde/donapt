@@ -1,7 +1,4 @@
-"""
-Centralizes application configuration, environment variables,
-API settings and configurable operational limits.
-"""
+"""Define shared settings and limits for the backend."""
 
 LEGAL_MAX_LEVELS = 3
 LEGAL_MAX_PAGES = 8
