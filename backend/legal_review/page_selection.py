@@ -112,7 +112,7 @@ _PATTERNS = (
         "教育用途|使用条款|使用条件|法律声明|免责声明|保密文件|保密信息|不得复制本手册|不得复制本文件"
     ), True),
     (re.compile(
-        "著作権|版権|無断転載|権利を留保|知的財産|ライセンス契約|使用許諾契約|無断複製|無断配布|無断転載|複製禁止|転載禁止|書面による許可なく|書面による同意なく|事前の書面による許可|"
+        "著作権|版権|無断転載|権利を留保|知的財産|ライセンス契約|使用許諾契約|無断複製|無断配布|複製禁止|転載禁止|書面による許可なく|書面による同意なく|事前の書面による許可|"
         "第三者への提供|第三者への開示|データマイニング|テキストマイニング|自動アクセス|情報検索システム|人工知能|機械学習|商用利用|商業目的|非商用|個人利用|個人使用|内部利用|内部使用|"
         "私的使用|教育目的|利用規約|使用条件|法的通知|免責事項|機密文書|機密情報|本書の複製を禁止|本書を複製してはならない"
     ), True),
@@ -133,23 +133,25 @@ def select_legal_pages(pages: list[dict]) -> list[dict]:
 
     edges = set(range(LEGAL_EDGE_PAGES)) | set(range(count - LEGAL_EDGE_PAGES, count))
     selected = edges.copy()
-    normalized = {
-        cjk: [_normalize(page["text"], cjk=cjk) for page in pages]
-        for cjk in (False, True)
-    }
-    for pattern, cjk in _PATTERNS:
-        texts = normalized[cjk]
+    for cjk in (False, True):
+        texts = [_normalize(page["text"], cjk=cjk) for page in pages]
+        patterns = [pattern for pattern, is_cjk in _PATTERNS if is_cjk == cjk]
         for index, text in enumerate(texts):
-            if index not in edges and pattern.search(text):
+            if index not in edges and any(pattern.search(text) for pattern in patterns):
                 selected.update(range(index - 1, index + 2))
+
+        separator = "" if cjk else " "
         for index, (left, right) in enumerate(zip(texts, texts[1:])):
-            if index in edges and index + 1 in edges:
+            neighbors = range(max(0, index - 1), min(count, index + 3))
+            if all(neighbor in selected for neighbor in neighbors):
                 continue
+            joined = left + separator + right
+            right_start = len(left) + len(separator)
             if any(
-                match.start() < len(left) and match.end() > len(left) + 1
-                for match in pattern.finditer(left + " " + right)
+                match.start() < len(left) and match.end() > right_start
+                for pattern in patterns for match in pattern.finditer(joined)
             ):
-                selected.update(range(max(0, index - 1), min(count, index + 3)))
+                selected.update(neighbors)
     return [pages[index] for index in sorted(selected)]
 
 

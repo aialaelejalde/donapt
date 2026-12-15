@@ -3,7 +3,9 @@ restrictions and conditions for the intended uses."""
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from itertools import count
 from pathlib import Path
 
 from backend.integrations.openai import (
@@ -60,7 +62,12 @@ class PdfReview:
 def interpret_web_review(primary_url: str | None, document_url: str) -> WebReview:
     """Review legal information from web sources using an AI model
     before downloading the technical document."""
-    with collect_legal_information(primary_url, document_url) as collector:
+    collection = collect_legal_information(primary_url, document_url)
+    with ExitStack() as stack:
+        try:
+            collector = stack.enter_context(collection)
+        except (ValueError, RuntimeError, OSError) as error:
+            return WebReview("technical_unavailable", None, {}, str(error), "source_read_failed")
         primary = collector.primary
         primary_source = asdict(primary)
         sources = {}
@@ -81,26 +88,25 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
             return WebReview("technical_unavailable", None, sources,
                              "The legal instructions could not be loaded.", "prompt_unavailable")
         available_ids = collector.available_link_ids()
-        context = [{
-            "role": "user",
-            "content": json.dumps({
-                "target_document": document_url,
-                "primary": primary_source,
-                "available_link_ids": available_ids,
-            }, ensure_ascii=False),
-        }]
+        initial = {
+            "target_document": document_url,
+            "primary": primary_source,
+            "available_link_ids": available_ids,
+        }
+        history = []
 
+        error_code = "generation_failed"
         try:
-            for turn in range(1, LEGAL_MAX_WEB_GENERATIONS + 1):
+            for turn in count(1):
                 check_cancelled()
-                tools = [_READ_PAGES] if available_ids and turn < LEGAL_MAX_WEB_GENERATIONS else []
-                final_turn = turn == LEGAL_MAX_WEB_GENERATIONS
+                final_turn = turn >= LEGAL_MAX_WEB_GENERATIONS
+                tools = [_READ_PAGES] if available_ids and not final_turn else []
                 error_code = "generation_failed"
                 response = create_response({
                     "model": LEGAL_MODEL,
                     "reasoning": {"effort": LEGAL_REASONING_EFFORT},
                     "instructions": instructions + _FINAL_WEB_INPUT_NOTE if final_turn else instructions,
-                    "input": _final_web_context(context, sources) if final_turn else context,
+                    "input": _web_context(initial, history, sources if final_turn else None),
                     "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
                     "include": ["reasoning.encrypted_content"],
                     "text": {"format": _WEB_FORMAT},
@@ -129,30 +135,22 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                     previous = sources.get(url)
                     if previous is not None and previous["error"] is None:
                         continue
-                    if error is None or (
-                        result["pages"] and (previous is None or not _readable_texts({url: previous}))
-                    ):
+                    if error is None or (error == "pdf_extraction_incomplete" and result["pages"]):
                         sources[url] = result
                     elif error not in {"already_visited", "depth_limit", "page_limit"}:
                         sources.setdefault(url, result)
 
                 available_ids = collector.available_link_ids()
-                context.extend(output)
-                context.append({
+                history.extend(output)
+                history.append({
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": json.dumps({
-                        "results": results,
-                        "available_link_ids": available_ids,
-                    }, ensure_ascii=False),
+                    "output": {"results": results, "available_link_ids": available_ids},
                 })
         except OpenAIRequestError as error:
             return WebReview("technical_unavailable", None, sources, str(error), error.code, error.status)
         except (ValueError, RuntimeError, OSError) as error:
             return WebReview("technical_unavailable", None, sources, str(error), error_code)
-
-        return WebReview("technical_unavailable", None, sources, "Web review did not finish.",
-                         "generation_unfinished")
 
 
 def interpret_pdf_review(
@@ -164,7 +162,7 @@ def interpret_pdf_review(
     web_decision = web_review.decision
     if web_decision != "internal_review_required":
         return PdfReview(
-            decide_pdf_review(web_decision, None, pdf_text_available=False),
+            decide_pdf_review(web_decision, None),
             error=web_review.error,
             error_code=web_review.error_code,
             provider_status=web_review.provider_status,
@@ -179,7 +177,7 @@ def interpret_pdf_review(
             extracted = saved_pages
     except (RuntimeError, ValueError, OSError):
         return PdfReview(
-            decide_pdf_review(web_decision, None, pdf_text_available=False),
+            "technical_unavailable",
             error="pdf_extraction_failed",
             error_code="pdf_extraction_failed",
         )
@@ -192,17 +190,14 @@ def interpret_pdf_review(
     if page_errors:
         technical_failure = any(code != "ocr_no_text" for _, code in page_errors)
         return PdfReview(
-            "technical_unavailable" if technical_failure else decide_pdf_review(
-                web_decision, None, pdf_text_available=any(page["text"] for page in extracted),
-                pdf_extraction_incomplete=True,
-            ),
+            "technical_unavailable" if technical_failure else "verification_incomplete",
             error="pdf_extraction_incomplete",
             error_code="pdf_extraction_incomplete",
             page_errors=page_errors,
         )
     if not any(page["text"] for page in extracted):
         return PdfReview(
-            decide_pdf_review(web_decision, None, pdf_text_available=False),
+            "technical_unavailable",
             error="no_readable_text",
             error_code="no_readable_text",
         )
@@ -253,29 +248,34 @@ def interpret_pdf_review(
             error=str(error),
             error_code=error_code,
         )
-    decision = decide_pdf_review(web_decision, operations, pdf_text_available=True)
+    decision = decide_pdf_review(web_decision, operations)
     return PdfReview(decision, operations, pages=extracted if decision == "authorized" else None)
 
 
-def _final_web_context(context: list[dict], sources: dict[str, dict]) -> list[dict]:
-    """Build the final web review request with all collected evidence,
-    without repeating source content or navigation options."""
-    initial = json.loads(context[0]["content"])
-    web_sources, web_references = _project_web_evidence(sources)
-    items = [{"role": "user", "content": json.dumps({
-        "target_document": initial["target_document"],
-        "primary_url": initial["primary"]["url"],
-        "web_sources": list(web_sources.values()),
-        "web_references": web_references,
-    }, ensure_ascii=False, separators=(",", ":"))}]
-    for item in context[1:]:
+def _web_context(initial: dict, history: list[dict], final_sources: dict[str, dict] | None) -> list[dict]:
+    """Build the input for each web review request."""
+    final = final_sources is not None
+    separators = (",", ":") if final else None
+    content = initial
+    if final_sources is not None:
+        web_sources, web_references = _project_web_evidence(final_sources)
+        content = {
+            "target_document": initial["target_document"],
+            "primary_url": initial["primary"]["url"],
+            "web_sources": list(web_sources.values()),
+            "web_references": web_references,
+        }
+
+    items = [{"role": "user", "content": json.dumps(content, ensure_ascii=False, separators=separators)}]
+    for item in history:
         if item["type"] == "function_call_output":
-            results = json.loads(item["output"])["results"]
-            receipts = [
-                {key: result[key] for key in ("url", "error") if key in result}
-                for result in results
-            ]
-            item = {**item, "output": json.dumps({"results": receipts}, ensure_ascii=False, separators=(",", ":"))}
+            output = item["output"]
+            if final:
+                output = {"results": [
+                    {key: result[key] for key in ("url", "error") if key in result}
+                    for result in output["results"]
+                ]}
+            item = {**item, "output": json.dumps(output, ensure_ascii=False, separators=separators)}
         items.append(item)
     return items
 

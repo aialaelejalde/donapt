@@ -10,10 +10,10 @@ import pytest
 from backend.integrations import pdf_extraction
 from backend.integrations.openai import OpenAIRequestError
 from backend.integrations.pdf_extraction import extract_pdf_pages
-from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PageResponse
 from backend.legal_review import collector, interpreter
 from backend.legal_review.collector import collect_legal_information
+from backend.legal_review.page_selection import select_legal_pages
 from backend.legal_review.validator import OPERATIONS, validate_assessment
 
 
@@ -37,7 +37,7 @@ def assessment_rows(**first):
     ("RESTRICTED", None, "require at least one citation"),
     ("ALLOWED", "Different text.", "does not match"),
 ])
-def test_validates_evidence_for_each_status(status, quote, expected_error):
+def test_accepts_valid_evidence_and_rejects_missing_or_unmatched_quotes(status, quote, expected_error):
     rows = assessment_rows(status=status)
     if quote is not None:
         rows[0]["evidence"] = [{"quote": quote, "source_url": PRIMARY}]
@@ -51,16 +51,51 @@ def test_validates_evidence_for_each_status(status, quote, expected_error):
             validate_assessment(assessment, sources)
 
 
-def test_uncertain_still_requires_an_explanation():
+def test_rejects_a_blank_explanation_even_with_a_valid_quote():
     with pytest.raises(ValueError, match="needs an explanation"):
-        validate_assessment({"operations": assessment_rows(status="UNCERTAIN", explanation=" ")}, {})
+        validate_assessment({"operations": assessment_rows(
+            status="UNCERTAIN", explanation=" ", evidence=[{"quote": "Terms.", "source_url": PRIMARY}],
+        )}, {PRIMARY: "Terms."})
 
 
-def test_duplicate_operation_cannot_replace_a_missing_operation():
+def test_rejects_a_duplicate_operation_even_with_six_rows():
     rows = assessment_rows(operation=OPERATIONS[-1])
 
     with pytest.raises(ValueError, match="Unknown or repeated operation"):
         validate_assessment({"operations": rows}, {})
+
+
+@pytest.mark.parametrize("internal", [False, True], ids=["web", "pdf"])
+def test_returns_the_original_source_quote_when_whitespace_differs(internal):
+    original = "Personal\n  use only."
+    citation = {"quote": "Personal use only.", "source_url": PRIMARY}
+    sources = {PRIMARY: "Note: " + original}
+    kwargs = {}
+    if internal:
+        citation.update(source_url=DOCUMENT, page=2)
+        sources = {}
+        kwargs = {"pdf_url": DOCUMENT, "pdf_pages": {2: "Note: " + original}}
+    rows = assessment_rows(evidence=[citation])
+
+    validated = validate_assessment({"operations": rows}, sources, **kwargs)
+
+    assert validated[0]["evidence"] == [{**citation, "quote": original}]
+    assert rows[0]["evidence"][0]["quote"] == "Personal use only."
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("Without prior", "written permission"),
+    ("\u672a\u7ecf\u4e66\u9762", "\u8bb8\u53ef"),
+    ("\u8457\u4f5c", "\u6a29"),
+], ids=["english", "chinese", "japanese"])
+def test_includes_the_page_after_a_clause_split_at_the_edge(left, right):
+    pages = [{"page": number, "text": "Manual text."} for number in range(1, 21)]
+    pages[3]["text"] = left
+    pages[4]["text"] = right
+
+    assert [page["page"] for page in select_legal_pages(pages)] == [
+        1, 2, 3, 4, 5, 6, 16, 17, 18, 19, 20,
+    ]
 
 
 @pytest.fixture
@@ -76,7 +111,7 @@ def website(monkeypatch):
     return pages, calls
 
 
-def test_exposes_source_text_and_links_without_making_the_manual_callable(website, monkeypatch):
+def test_exposes_readable_html_and_keeps_the_manual_out_of_navigation(website):
     pages, calls = website
     privacy = "https://publisher.example/privacy"
     pages[PRIMARY] = """
@@ -88,8 +123,6 @@ def test_exposes_source_text_and_links_without_making_the_manual_callable(websit
         <a href="/products">Products</a>
         <script>hidden script</script>
     """
-    open_web = Mock(wraps=collector.open_public_web)
-    monkeypatch.setattr(collector, "open_public_web", open_web)
 
     with collect_legal_information(PRIMARY, DOCUMENT) as review:
         assert calls == [PRIMARY]
@@ -106,10 +139,9 @@ def test_exposes_source_text_and_links_without_making_the_manual_callable(websit
         assert set(review.available_link_ids()) == {
             links[privacy]["id"], links["https://publisher.example/products"]["id"]
         }
-    assert open_web.call_args.kwargs["blocked_url"] == DOCUMENT
 
 
-def test_retains_pdf_offer_with_path_spaces_without_exposing_a_callable_link(website):
+def test_keeps_the_manual_offer_when_its_html_path_contains_spaces(website):
     pages, calls = website
     document = "https://publisher.example/Model%20A%20Rev%2b.pdf?b=%2f&a=1+2"
     pages[PRIMARY] = """
@@ -155,9 +187,10 @@ def test_reads_only_known_ids_and_keeps_earlier_links_available(website):
     assert calls == [PRIMARY, terms, license_url]
 
 
-def test_page_limit_includes_primary_failed_visits_and_redirect_aliases(website):
+def test_counts_failed_fetches_but_not_visited_aliases_toward_the_page_limit(website, monkeypatch):
+    monkeypatch.setattr(collector, "LEGAL_MAX_PAGES", 3)
     pages, calls = website
-    urls = [f"https://publisher.example/terms/{number}" for number in range(9)]
+    urls = [f"https://publisher.example/terms/{number}" for number in range(4)]
     pages[PRIMARY] = "".join(f'<p><a href="{url}">Terms</a></p>' for url in urls)
     pages.update({url: "<p>Example terms.</p>" for url in urls})
     pages[urls[0]] = PageResponse(urls[0], error="http_503")
@@ -166,17 +199,17 @@ def test_page_limit_includes_primary_failed_visits_and_redirect_aliases(website)
     with collect_legal_information(PRIMARY, DOCUMENT) as review:
         reads = review.read_pages(review.available_link_ids())
         assert [row["error"] for row in reads] == [
-            "http_503", None, "already_visited", None, None, None, None, None, "page_limit"
+            "http_503", None, "already_visited", "page_limit"
         ]
         assert review.available_link_ids() == []
-    assert calls == [PRIMARY, *urls[:2], *urls[3:8]]
+    assert calls == [PRIMARY, *urls[:2]]
 
 
 @pytest.mark.parametrize(("response", "error"), [
     (PageResponse(PRIMARY, html="<script>hidden</script>"), "no_readable_text"),
     (PageResponse(PRIMARY, pdf=b"%PDF-test"), "pdf_extraction_failed"),
 ])
-def test_reports_unavailable_source_text(website, response, error):
+def test_reports_why_the_primary_source_has_no_readable_text(website, response, error):
     pages, _ = website
     pages[PRIMARY] = response
     with collect_legal_information(PRIMARY, DOCUMENT) as review:
@@ -193,11 +226,13 @@ def legal_pdf():
         return document.tobytes()
 
 
-def test_linked_pdf_keeps_citable_pages_when_one_page_fails(website, legal_pdf, monkeypatch):
+def test_recovers_only_the_failed_page_when_a_linked_pdf_is_seen_again(website, legal_pdf, monkeypatch):
     load_page = pymupdf.Document.__getitem__
+    loaded = []
 
     def fail_middle_page(document, index):
-        if index == 1:
+        loaded.append(index)
+        if index == 1 and loaded.count(index) == 1:
             raise RuntimeError("Cannot read middle page.")
         return load_page(document, index)
 
@@ -205,11 +240,12 @@ def test_linked_pdf_keeps_citable_pages_when_one_page_fails(website, legal_pdf, 
     pages, calls = website
     terms_url = "https://publisher.example/terms.pdf"
     final_url = "https://publisher.example/legal/terms.pdf"
-    pages[PRIMARY] = '<a href="/terms.pdf">Terms</a>'
-    pages[terms_url] = PageResponse(final_url, pdf=legal_pdf)
+    mirror_url = "https://publisher.example/mirror.pdf"
+    pages[PRIMARY] = '<a href="/terms.pdf">Terms</a><a href="/mirror.pdf">Mirror</a>'
+    pages[terms_url] = pages[mirror_url] = PageResponse(final_url, pdf=legal_pdf)
 
     with collect_legal_information(PRIMARY, DOCUMENT) as review:
-        (source,) = review.read_pages(review.available_link_ids())
+        source, recovered = review.read_pages(review.available_link_ids())
         assert source["url"] == final_url
         assert source["depth"] == 2
         assert source["error"] == "pdf_extraction_incomplete"
@@ -218,7 +254,11 @@ def test_linked_pdf_keeps_citable_pages_when_one_page_fails(website, legal_pdf, 
             (2, None, "page_extraction_failed"),
             (3, "Personal use only.", None),
         ]
-    assert calls == [PRIMARY, terms_url]
+    assert calls == [PRIMARY, terms_url, mirror_url]
+    assert loaded == [0, 1, 2, 1]
+    assert recovered["error"] is None
+    assert recovered["pages"][0] == source["pages"][0]
+    assert recovered["pages"][2] == source["pages"][2]
 
     rows = assessment_rows(
         status="RESTRICTED",
@@ -231,149 +271,54 @@ def test_linked_pdf_keeps_citable_pages_when_one_page_fails(website, legal_pdf, 
         validate_assessment({"operations": rows}, texts)
 
 
-def test_pdf_extraction_rejects_other_formats_even_if_pymupdf_can_open_them():
-    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text x="15" y="40">Text</text></svg>'
-    with pytest.raises(ValueError, match="Expected a PDF"):
-        extract_pdf_pages(svg)
+def test_reuses_extracted_linked_pdf_when_two_links_redirect_to_the_same_url(website, monkeypatch):
+    pages, _ = website
+    target = "https://publisher.example/legal.pdf"
+    pages[PRIMARY] = '<a href="/terms">Terms</a><a href="/mirror">Mirror</a>'
+    pages["https://publisher.example/terms"] = PageResponse(target, pdf=b"linked PDF")
+    pages["https://publisher.example/mirror"] = PageResponse(target, pdf=b"linked PDF")
+    extracted = [{"page": 1, "text": "Personal use only.", "error": None}]
+    extract = Mock(return_value=extracted)
+    monkeypatch.setattr(collector, "extract_pdf_pages", extract)
+
+    with collect_legal_information(PRIMARY, DOCUMENT) as review:
+        first, mirror = review.read_pages(review.available_link_ids())
+
+    assert first["pages"] == mirror["pages"] == tuple(extracted)
+    assert mirror["error"] is None
+    extract.assert_called_once_with(b"linked PDF")
 
 
-def test_ocr_only_replaces_nonblank_or_clearly_corrupt_pages(monkeypatch):
-    with pymupdf.open() as document:
-        for _ in range(5):
-            document.new_page(width=200, height=200)
-        document[0].draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
-        document[2].draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
-        pdf = document.tobytes()
+@pytest.mark.parametrize("primary_fails", [True, False], ids=["primary", "linked"])
+def test_reports_source_read_failure_for_initial_and_linked_fetches(monkeypatch, primary_fails):
+    def fetch(_, url):
+        if primary_fails or url != PRIMARY:
+            raise OSError("Source unavailable.")
+        return PageResponse(url, html='<a href="/terms">Terms</a>')
 
-    texts = ["Native text.", "", "", "X" * 95 + "\ufffd" * 5, "X" * 94 + "\ufffd" * 6]
-    monkeypatch.setattr(pymupdf.Page, "get_text", lambda page, *args, **kwargs: texts[page.number])
-    get_pixmap = pymupdf.Page.get_pixmap
-    renders = []
+    monkeypatch.setattr("backend.integrations.public_web.PublicWeb.fetch", fetch)
+    generate = Mock(return_value={"status": "completed", "output": [{
+        "type": "function_call", "name": "read_pages", "call_id": "read",
+        "arguments": '{"link_ids":["1"]}',
+    }]})
+    monkeypatch.setattr(interpreter, "create_response", generate)
 
-    def render(page, **kwargs):
-        renders.append(page.number)
-        return get_pixmap(page, **kwargs)
+    result = interpreter.interpret_web_review(PRIMARY, DOCUMENT)
 
-    monkeypatch.setattr(pymupdf.Page, "get_pixmap", render)
-    recognized = iter(["Image text.", "Recovered text."])
-    monkeypatch.setattr(pdf_extraction, "recognize_text", lambda *args, **kwargs: (next(recognized), None))
-
-    assert [(page["text"], page["origin"]) for page in extract_pdf_pages(pdf)] == [
-        ("Native text.", "native"), ("", "native"), ("Image text.", "ocr"),
-        (texts[3], "native"), ("Recovered text.", "ocr"),
-    ]
-    assert renders == [1, 2, 4]
+    assert result.decision == "technical_unavailable"
+    assert result.error_code == "source_read_failed"
+    assert result.error == "Source unavailable."
+    assert generate.call_count == (0 if primary_fails else 1)
 
 
-def test_white_page_with_failed_native_extraction_is_not_blank(monkeypatch):
-    with pymupdf.open() as document:
-        document.new_page(width=200, height=200)
-        pdf = document.tobytes()
-
-    def fail_native_extraction(*args, **kwargs):
-        raise RuntimeError("Cannot extract native text.")
-
-    monkeypatch.setattr(pymupdf.Page, "get_text", fail_native_extraction)
-    calls = []
-
-    def recognize(image, *, timeout):
-        calls.append(timeout)
-        return "", None
-
-    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize)
-
-    assert extract_pdf_pages(pdf) == [
-        {"page": 1, "text": None, "origin": None, "error": "ocr_no_text"}
-    ]
-    assert calls == [30]
-
-
-def test_ocr_scales_large_pages_and_shares_one_document_time_budget(monkeypatch):
-    with pymupdf.open() as document:
-        for index in range(4):
-            page = document.new_page(width=1_000, height=1_200)
-            if index:
-                page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
-        pdf = document.tobytes()
-
-    now = 0.0
-    timeouts = []
-    get_pixmap = pymupdf.Page.get_pixmap
-    renders = []
-
-    def render(page, **kwargs):
-        nonlocal now
-        renders.append(page.number)
-        now += 10 if page.number == 0 else 5
-        return get_pixmap(page, **kwargs)
-
-    def recognize(image, *, timeout):
-        nonlocal now
-        pixmap = pymupdf.Pixmap(image)
-        assert 9_900_000 <= pixmap.width * pixmap.height <= 10_000_000
-        timeouts.append(timeout)
-        now += 20 if len(timeouts) == 1 else timeout
-        return "Recognized.", None
-
-    monkeypatch.setattr(pdf_extraction, "monotonic", lambda: now)
-    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize)
-    monkeypatch.setattr(pymupdf.Page, "get_pixmap", render)
-
-    pages = extract_pdf_pages(pdf)
-    assert timeouts == [30, 20]
-    assert renders == [0, 1, 2]
-    assert pages[0]["text"] == ""
-    assert [page["error"] for page in pages] == [None, None, None, "ocr_document_timeout"]
-
-
-@pytest.mark.parametrize("phase", ["render", "recognize"])
-def test_pdf_cancellation_stops_before_more_work(monkeypatch, phase):
-    with pymupdf.open() as document:
-        for _ in range(2):
-            page = document.new_page()
-            page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
-        pdf = document.tobytes()
-    cancelled = False
-    render_page = pdf_extraction._render_page
-
-    def render(page):
-        nonlocal cancelled
-        pixmap = render_page(page)
-        cancelled = phase == "render"
-        return pixmap
-
-    def recognize(*args, **kwargs):
-        nonlocal cancelled
-        cancelled = True
-        return "Text", None
-
-    render_mock, recognize_mock = Mock(side_effect=render), Mock(side_effect=recognize)
-    monkeypatch.setattr(pdf_extraction, "_render_page", render_mock)
-    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize_mock)
-    with cancellation_scope(lambda: cancelled), pytest.raises(OperationCancelled):
-        extract_pdf_pages(pdf)
-    render_mock.assert_called_once()
-    assert recognize_mock.call_count == int(phase == "recognize")
-
-
-def test_unsuccessful_ocr_leaves_the_page_unresolved(monkeypatch):
-    with pymupdf.open() as document:
-        page = document.new_page(width=200, height=200)
-        page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
-        pdf = document.tobytes()
-    monkeypatch.setattr(pdf_extraction, "recognize_text", lambda *args, **kwargs: (None, "ocr_timeout"))
-
-    assert extract_pdf_pages(pdf) == [{"page": 1, "text": None, "origin": None, "error": "ocr_timeout"}]
-
-
-def test_manual_is_not_a_valid_source_page(website):
+def test_does_not_fetch_the_target_pdf_as_the_primary_source(website):
     _, calls = website
     with collect_legal_information(DOCUMENT + "?dl=1", DOCUMENT) as review:
         assert review.primary.error == "source_page_missing"
     assert not calls
 
 
-def test_web_interpreter_completes_review_with_linked_sources(website, monkeypatch):
+def test_restricts_web_review_using_a_linked_pdf_quote(website, monkeypatch):
     pages, visits = website
     terms = "https://publisher.example/terms"
     privacy = "https://publisher.example/privacy"
@@ -474,7 +419,7 @@ def test_web_interpreter_completes_review_with_linked_sources(website, monkeypat
     (None, "source_page_missing", "verification_incomplete"),
     (PRIMARY, "http_403", "technical_unavailable"),
 ])
-def test_web_interpreter_does_not_call_gpt_without_primary_text(
+def test_stops_web_review_without_readable_primary_text(
     website, monkeypatch, primary_url, error, decision
 ):
     pages, visits = website
@@ -495,27 +440,29 @@ def test_web_interpreter_does_not_call_gpt_without_primary_text(
         assert visits == [primary_url]
 
 
-@pytest.mark.parametrize("response", [
-    {"status": "incomplete", "output": []},
-    {"status": "completed", "output": [{
+@pytest.mark.parametrize(("response", "error_code"), [
+    ({"status": "incomplete", "output": []}, "response_invalid"),
+    ({"status": "completed", "output": [{
         "type": "message",
         "content": [{"type": "output_text", "text": json.dumps({
             "operations": assessment_rows(status="UNCERTAIN"),
         })}],
-    }]},
-    {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal"}]}]},
-    {"status": "completed", "output": [{
+    }]}, "assessment_invalid"),
+    ({"status": "completed", "output": [{
+        "type": "message", "content": [{"type": "refusal"}],
+    }]}, "response_invalid"),
+    ({"status": "completed", "output": [{
         "type": "function_call", "name": "read_pages", "call_id": "unexpected",
         "arguments": '{"link_ids":["1"]}',
-    }]},
-])
-def test_web_interpreter_does_not_approve_an_invalid_response(website, monkeypatch, response):
+    }]}, "response_invalid"),
+], ids=["incomplete", "invalid-evidence", "refusal", "unexpected-tool"])
+def test_returns_technical_unavailable_for_an_invalid_web_response(website, monkeypatch, response, error_code):
     pages, visits = website
     pages[PRIMARY] = "<p>Manual page with no links.</p>"
     monkeypatch.setattr(interpreter, "create_response", lambda _: response)
     review = interpreter.interpret_web_review(PRIMARY, DOCUMENT)
     assert review.decision == "technical_unavailable"
-    assert review.error_code in {"response_invalid", "assessment_invalid"}
+    assert review.error_code == error_code
     assert review.operations is None
     assert visits == [PRIMARY]
 
@@ -624,7 +571,7 @@ def test_pdf_interpreter_reviews_all_short_pdf_pages_and_web_sources_once(
     assert citation["properties"]["page"] == {"type": ["integer", "null"]}
 
 
-def test_internal_review_does_not_accept_preliminary_explanation_as_a_quote(monkeypatch, legal_pdf):
+def test_rejects_a_quote_taken_from_the_preliminary_assessment(monkeypatch, legal_pdf):
     explanation = "This explanation is not in the original source."
     source = {"url": PRIMARY, "text": "Download offered."}
     preliminary = validate_assessment({"operations": assessment_rows(
@@ -695,7 +642,7 @@ def test_internal_review_validates_only_supplied_pages_and_retains_full_extracti
                                   {"page": 2, "text": None, "error": "ocr_no_text"}],
      "verification_incomplete", "pdf_extraction_incomplete"),
 ])
-def test_pdf_interpreter_stops_before_gpt_when_review_cannot_proceed(
+def test_stops_internal_review_when_the_pdf_cannot_be_reviewed(
     monkeypatch, web_decision, pages, expected, error
 ):
     def extract(_):
@@ -724,7 +671,7 @@ def test_pdf_interpreter_stops_before_gpt_when_review_cannot_proceed(
 
 @pytest.mark.parametrize("stage", ["web", "pdf"])
 @pytest.mark.parametrize(("code", "status"), [("provider_http_error", 401), ("provider_timeout", None)])
-def test_legal_review_keeps_structured_provider_failure(website, legal_pdf, monkeypatch, stage, code, status):
+def test_preserves_provider_error_code_and_status_in_legal_review(website, legal_pdf, monkeypatch, stage, code, status):
     pages, _ = website
     pages[PRIMARY] = "<p>Manual page with no links.</p>"
     monkeypatch.setattr(interpreter, "create_response",

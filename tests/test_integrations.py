@@ -12,13 +12,15 @@ from pathlib import Path
 from time import monotonic, sleep
 from unittest.mock import Mock
 
+import pymupdf
 import pytest
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
 from backend.document_search.download import download_pdf
-from backend.integrations import exa, ocr, openai, public_web
+from backend.integrations import exa, ocr, openai, pdf_extraction, public_web
 from backend.integrations import temporary_process
+from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
 
@@ -845,6 +847,141 @@ def test_exa_rejects_missing_key_before_sending(monkeypatch, exa_api):
         exa.search_exa("query")
 
     exa_api.assert_not_called()
+
+
+def test_pdf_extraction_rejects_other_formats_even_if_pymupdf_can_open_them():
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text x="15" y="40">Text</text></svg>'
+    with pytest.raises(ValueError, match="Expected a PDF"):
+        extract_pdf_pages(svg)
+
+
+def test_uses_ocr_for_images_and_corrupt_native_text_but_not_blank_pages(monkeypatch):
+    with pymupdf.open() as document:
+        for _ in range(5):
+            document.new_page(width=200, height=200)
+        document[0].draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        document[2].draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        pdf = document.tobytes()
+
+    texts = ["Native text.", "", "", "X" * 95 + "\ufffd" * 5, "X" * 94 + "\ufffd" * 6]
+    monkeypatch.setattr(pymupdf.Page, "get_text", lambda page, *args, **kwargs: texts[page.number])
+    get_pixmap = pymupdf.Page.get_pixmap
+    renders = []
+
+    def render(page, **kwargs):
+        renders.append(page.number)
+        return get_pixmap(page, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", render)
+    recognized = iter(["Image text.", "Recovered text."])
+    monkeypatch.setattr(pdf_extraction, "recognize_text", lambda *args, **kwargs: (next(recognized), None))
+
+    assert [(page["text"], page["origin"]) for page in extract_pdf_pages(pdf)] == [
+        ("Native text.", "native"), ("", "native"), ("Image text.", "ocr"),
+        (texts[3], "native"), ("Recovered text.", "ocr"),
+    ]
+    assert renders == [1, 2, 4]
+
+
+def test_leaves_a_white_page_unresolved_when_native_extraction_fails(monkeypatch):
+    with pymupdf.open() as document:
+        document.new_page(width=200, height=200)
+        pdf = document.tobytes()
+
+    def fail_native_extraction(*args, **kwargs):
+        raise RuntimeError("Cannot extract native text.")
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", fail_native_extraction)
+    calls = []
+
+    def recognize(image, *, timeout):
+        calls.append(timeout)
+        return "", None
+
+    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize)
+
+    assert extract_pdf_pages(pdf) == [
+        {"page": 1, "text": None, "origin": None, "error": "ocr_no_text"}
+    ]
+    assert len(calls) == 1
+
+
+def test_ocr_scales_large_pages_and_shares_one_document_time_budget(monkeypatch):
+    with pymupdf.open() as document:
+        for index in range(4):
+            page = document.new_page(width=1_000, height=1_200)
+            if index:
+                page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        pdf = document.tobytes()
+
+    now = 0.0
+    timeouts = []
+    get_pixmap = pymupdf.Page.get_pixmap
+    renders = []
+
+    def render(page, **kwargs):
+        nonlocal now
+        renders.append(page.number)
+        now += 10 if page.number == 0 else 5
+        return get_pixmap(page, **kwargs)
+
+    def recognize(image, *, timeout):
+        nonlocal now
+        pixmap = pymupdf.Pixmap(image)
+        assert 9_900_000 <= pixmap.width * pixmap.height <= 10_000_000
+        timeouts.append(timeout)
+        now += 20 if len(timeouts) == 1 else timeout
+        return "Recognized.", None
+
+    monkeypatch.setattr(pdf_extraction, "monotonic", lambda: now)
+    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize)
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", render)
+
+    pages = extract_pdf_pages(pdf)
+    assert timeouts == [30, 20]
+    assert renders == [0, 1, 2]
+    assert pages[0]["text"] == ""
+    assert [page["error"] for page in pages] == [None, None, None, "ocr_document_timeout"]
+
+
+@pytest.mark.parametrize("phase", ["render", "recognize"])
+def test_stops_pdf_extraction_after_cancellation(monkeypatch, phase):
+    with pymupdf.open() as document:
+        for _ in range(2):
+            page = document.new_page()
+            page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        pdf = document.tobytes()
+    cancelled = False
+    render_page = pdf_extraction._render_page
+
+    def render(page):
+        nonlocal cancelled
+        pixmap = render_page(page)
+        cancelled = phase == "render"
+        return pixmap
+
+    def recognize(*args, **kwargs):
+        nonlocal cancelled
+        cancelled = True
+        return "Text", None
+
+    render_mock, recognize_mock = Mock(side_effect=render), Mock(side_effect=recognize)
+    monkeypatch.setattr(pdf_extraction, "_render_page", render_mock)
+    monkeypatch.setattr(pdf_extraction, "recognize_text", recognize_mock)
+    with cancellation_scope(lambda: cancelled), pytest.raises(OperationCancelled):
+        extract_pdf_pages(pdf)
+    render_mock.assert_called_once()
+    assert recognize_mock.call_count == int(phase == "recognize")
+
+
+def test_keeps_the_ocr_error_on_an_unresolved_pdf_page(monkeypatch):
+    with pymupdf.open() as document:
+        page = document.new_page(width=200, height=200)
+        page.draw_rect((20, 20, 80, 80), fill=(0, 0, 0))
+        pdf = document.tobytes()
+    monkeypatch.setattr(pdf_extraction, "recognize_text", lambda *args, **kwargs: (None, "ocr_timeout"))
+
+    assert extract_pdf_pages(pdf) == [{"page": 1, "text": None, "origin": None, "error": "ocr_timeout"}]
 
 
 def test_ocr_returns_text_from_image_sent_to_stdin(monkeypatch):

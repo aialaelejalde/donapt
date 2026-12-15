@@ -1,7 +1,7 @@
-"""
-Validates the structure, completeness and supporting evidence
-of the legal interpretation returned by GPT.
-"""
+"""Validate legal review results and their supporting quotes."""
+
+import re
+
 
 OPERATIONS = (
     "AUTOMATED_ACCESS",
@@ -21,13 +21,7 @@ def validate_assessment(
     pdf_url: str | None = None,
     pdf_pages: dict[int, str] | None = None,
 ) -> list[dict]:
-    """Check that GPT has correctly returned all six operations,
-    with valid statuses, explanations and supporting citations.
-
-    Return the six operation assessments if all checks pass.
-    Otherwise, raise an error. This function does not verify whether
-    GPT's legal interpretation is correct.
-    """
+    """Check all six operations and their supporting quotes."""
     if not isinstance(assessment, dict) or assessment.keys() != {"operations"}:
         raise ValueError("Expected an object with only the operations field.")
     rows = assessment["operations"]
@@ -39,11 +33,12 @@ def validate_assessment(
     texts: dict[tuple[str, int | None], tuple[str, ...]] = {}
     for url, source in web_sources.items():
         fragments = [source] if isinstance(source, str) else source
-        texts[(url, None)] = tuple(" ".join(text.split()) for text in fragments)
+        texts[(url, None)] = tuple(fragments)
     if pdf_url is not None and pdf_pages is not None:
         for page, text in pdf_pages.items():
-            texts[(pdf_url, page)] = (" ".join(text.split()),)
+            texts[(pdf_url, page)] = (text,)
 
+    validated = []
     seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or row.keys() != {
@@ -66,19 +61,17 @@ def validate_assessment(
         if status in ("RESTRICTED", "UNCERTAIN") and not evidence:
             raise ValueError(f"{status.title()} operations require at least one citation.")
 
-        for citation in evidence:
-            _validate_citation(citation, texts, internal=pdf_url is not None)
+        validated.append({**row, "evidence": [
+            _validate_citation(citation, texts, internal=pdf_url is not None) for citation in evidence
+        ]})
 
-    return rows
+    return validated
 
 
 def _validate_citation(
     citation: object, texts: dict[tuple[str, int | None], tuple[str, ...]], *, internal: bool
-) -> None:
-    """Check that the text quoted by GPT actually appears in the
-    specified web source or PDF page. Raise an error if the
-    citation is invalid or the quoted text cannot be found.
-    """
+) -> dict:
+    """Validate a citation and return the original quote from the source."""
     fields = {"quote", "source_url", "page"} if internal else {"quote", "source_url"}
     if not isinstance(citation, dict) or citation.keys() != fields:
         raise ValueError("Invalid evidence fields.")
@@ -89,6 +82,11 @@ def _validate_citation(
     if page is not None and (type(page) is not int or page < 1):
         raise ValueError("Evidence page must be a positive integer or null.")
 
-    quote = " ".join(quote.split())
-    if not quote or not any(quote in text for text in texts.get((url, page), ())):
-        raise ValueError("Evidence does not match the cited source.")
+    words = quote.split()
+    if words:
+        pattern = re.compile(r"\s+".join(map(re.escape, words)))
+        for text in texts.get((url, page), ()):
+            match = pattern.search(text)
+            if match:
+                return {**citation, "quote": match.group()}
+    raise ValueError("Evidence does not match the cited source.")
