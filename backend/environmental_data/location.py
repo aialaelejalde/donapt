@@ -42,15 +42,23 @@ class Location(BaseModel):
         return str(self.id)
 
 
+def normalize_country_code(value: str) -> str:
+    """Return a valid country code from the catalogue in uppercase."""
+    code = value.strip()
+    if not re.fullmatch(r"[A-Za-z]{2}", code):
+        raise ValueError("Provide a two-letter ISO country code.")
+    code = code.upper()
+    if code not in COUNTRY_CODES:
+        raise ValueError("Select a country from the country catalogue.")
+    return code
+
+
 def search_locations(locality: str, country_code: str) -> tuple[Location, ...]:
     """Return country-matched suggestions in provider order, without selecting one."""
     query = locality.strip()
-    country = country_code.strip()
-    if not 3 <= len(query) <= 200 or not re.fullmatch(r"[A-Za-z]{2}", country):
-        raise ValueError("Provide 3–200 locality characters and a two-letter ISO country code.")
-    country = country.upper()
-    if country not in COUNTRY_CODES:
-        raise ValueError("Select a country from the country catalogue.")
+    if not 3 <= len(query) <= 200:
+        raise ValueError("Provide 3–200 locality characters.")
+    country = normalize_country_code(country_code)
     results = search_geocoding(query, country).get("results", [])
     if not isinstance(results, list):
         raise OpenMeteoError("Open-Meteo returned invalid geocoding results.")
@@ -81,7 +89,7 @@ def search_locations(locality: str, country_code: str) -> tuple[Location, ...]:
 
 
 def select_location(candidates: tuple[Location, ...], geocoding_id: int) -> Location:
-    """Confirm an explicit ID from the current search results only."""
+    """Return the candidate with the selected ID, or raise ValueError."""
     if type(geocoding_id) is int:
         for candidate in candidates:
             if candidate.id == geocoding_id:
@@ -101,7 +109,7 @@ def finite_reading(value: object) -> float | None:
 
 
 def _merge_candidates(candidates: list[Location]) -> Location | None:
-    """Resolve duplicate rows without preferring the first provider response."""
+    """Reject the candidate if coordinates disagree. Keep it without elevation if elevations disagree."""
     coordinates = {(place.latitude, place.longitude) for place in candidates}
     if len(coordinates) != 1:
         return None

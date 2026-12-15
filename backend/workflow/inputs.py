@@ -15,7 +15,7 @@ from types import MappingProxyType
 from pydantic import TypeAdapter
 
 from backend.compatibility.schema import ReviewedAnswers
-from backend.environmental_data.location import COUNTRY_CODES, Location
+from backend.environmental_data.location import Location, normalize_country_code
 from backend.technical_extraction.schema import Nonblank
 
 
@@ -57,9 +57,7 @@ def prepare_assessment_input(
         raise ValueError("Form values must be scalar.")
 
     data = {field: original[field] for field in ReviewedAnswers.model_fields if field in original}
-    country = _NONBLANK.validate_python(data.get("country"), strict=True).strip().upper()
-    if country not in COUNTRY_CODES:
-        raise ValueError("Select a country from the country catalogue.")
+    country = normalize_country_code(_NONBLANK.validate_python(data.get("country"), strict=True))
     if location is not None and location.country_code != country:
         raise ValueError("The selected location does not belong to the selected country.")
     data["country"] = country

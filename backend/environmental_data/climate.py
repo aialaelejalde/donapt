@@ -11,8 +11,8 @@ from backend.environmental_data.location import Location, finite_reading
 from backend.integrations.open_meteo import OpenMeteoError, fetch_archive
 
 VARIABLES = (
-    ("temperature_2m", "°C", "outdoor_temperature_c", "Outdoor temperature"),
-    ("relative_humidity_2m", "%", "outdoor_humidity_pct", "Outdoor relative humidity"),
+    ("temperature_2m", "°C", "outdoor_temperature_c", "Outdoor temperature", None),
+    ("relative_humidity_2m", "%", "outdoor_humidity_pct", "Outdoor relative humidity", (0, 100)),
 )
 
 
@@ -23,7 +23,9 @@ def historical_window(assessment_date: date) -> tuple[date, date]:
 
 
 def load_environment(location: Location | None, assessment_date: date) -> EnvironmentalData | None:
-    """Retrieve and process geographical and historical climate data for the selected locality."""
+    """Load outdoor climate ranges for the selected location. Keep its elevation if the archive fails.
+    Return None if no location was selected.
+    """
     if location is None:
         return None
 
@@ -52,8 +54,8 @@ def load_environment(location: Location | None, assessment_date: date) -> Enviro
 
     ranges = {}
     available_periods = []
-    for variable, unit, field, label in VARIABLES:
-        readings = _valid_readings(hours, hourly.get(variable), unit) if units.get(variable) == unit else {}
+    for variable, unit, field, label, limits in VARIABLES:
+        readings = _valid_readings(hours, hourly.get(variable), limits=limits) if units.get(variable) == unit else {}
         provenance[f"{variable}_valid_hours"] = str(len(readings))
         if not readings:
             limitations.append(f"{label} estimates are unavailable for the selected locality.")
@@ -106,7 +108,9 @@ def _parse_hour(value: object, start: date, end: date) -> datetime | None:
     return hour if start <= hour.date() <= end else None
 
 
-def _valid_readings(hours: list[datetime | None], values: object, unit: str) -> dict[datetime, float]:
+def _valid_readings(
+    hours: list[datetime | None], values: object, *, limits: tuple[float, float] | None = None,
+) -> dict[datetime, float]:
     """Filter invalid readings, remove duplicates and exclude conflicting hourly values."""
     if not isinstance(values, list) or len(hours) != len(values):
         return {}
@@ -114,7 +118,7 @@ def _valid_readings(hours: list[datetime | None], values: object, unit: str) -> 
     conflicts = set()
     for hour, raw_value in zip(hours, values):
         value = finite_reading(raw_value)
-        if hour is None or value is None or (unit == "%" and not 0 <= value <= 100):
+        if hour is None or value is None or (limits is not None and not limits[0] <= value <= limits[1]):
             continue
         if readings.setdefault(hour, value) != value:
             conflicts.add(hour)

@@ -99,6 +99,7 @@ def test_visible_electrical_answers_and_selected_location(form):
 
 @pytest.mark.parametrize(("field", "value"), [
     ("manufacturer", " "), ("model", ""), ("locality", " "), ("country", "XX"),
+    ("country", "ß"),
     ("equipment_condition", ""), ("clean_water", ""), ("main_source", ""), ("backup_power", None),
     ("voltage", "0"), ("voltage", True), ("voltage", "1_000"), ("frequency", "-50"), ("frequency", "NaN"),
 ])
@@ -2046,6 +2047,8 @@ def test_offline_journey_runs_production_modules_from_form_to_pdf(form, monkeypa
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _journey_transport)
     monkeypatch.setattr(run, "extract_technical_requirements", extraction.extract_technical_requirements)
     monkeypatch.setattr(document_identity, "count_input_tokens", count_input_tokens)
+    assess = Mock(wraps=run.assess)
+    monkeypatch.setattr(run, "assess", assess)
 
     options = search_locations("Bilbao", "ES")
     location = select_location(options, 1)
@@ -2056,6 +2059,10 @@ def test_offline_journey_runs_production_modules_from_form_to_pdf(form, monkeypa
     )
     started = manager.start("owner", initial, start_key="journey")
     finished = _wait_state(manager, "owner", started.id, "completed")
+    assess.assert_called_once()
+    assessment_input = assess.call_args.args[0]
+    assert assessment_input.environment.outdoor_temperature_c == (20, 20)
+    assert assessment_input.environment.outdoor_humidity_pct == (55, 55)
     report = finished.report
     assert report.location == "Bilbao, Spain" and report.assessment_date == initial.local_date
     assert report.outcome == "Further assessment required"
