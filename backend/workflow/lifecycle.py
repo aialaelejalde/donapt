@@ -36,6 +36,30 @@ _WORKSPACE_NAME = re.compile(r"assessment-[0-9a-f]{32}")
 _LOGGER = logging.getLogger(__name__)
 
 
+class StartConflict(RuntimeError):
+    """The requested start conflicts with the current evaluation."""
+
+
+class StartKeyConflict(ValueError):
+    """The start key was already used for a different request."""
+
+
+class StaleAttempt(StartConflict):
+    """The requested attempt no longer matches the current one."""
+
+
+class CancellationPending(StartConflict):
+    """The previous worker has not finished stopping."""
+
+
+class EvaluationNotFound(KeyError):
+    """No current evaluation matches the supplied identifiers."""
+
+
+class ClarificationConflict(RuntimeError):
+    """The requested clarification is not pending."""
+
+
 @dataclass(frozen=True)
 class EvaluationSnapshot:
     """Represent the current state and available results of an evaluation."""
@@ -47,6 +71,7 @@ class EvaluationSnapshot:
     outcome: Outcome | None
     report: AssessmentReport | None
     attempt_id: str
+    cancellation_pending: bool = False
 
 
 @dataclass
@@ -70,16 +95,23 @@ class _Evaluation:
     stop: Event = field(default_factory=Event)
     attempt_id: str = ""
 
+    @property
+    def cancellation_pending(self) -> bool:
+        return self.state == "cancelled" and self.worker is not None
+
     def snapshot(self) -> EvaluationSnapshot:
         """Return a snapshot of the current evaluation state."""
         return EvaluationSnapshot(
             self.id, self.state, self.stage, self.clarification_id, self.model_options, self.outcome, self.report,
-            self.attempt_id,
+            self.attempt_id, self.cancellation_pending,
         )
 
 
 class EvaluationLifecycle:
-    def __init__(self, root: Path | None = None, *, clock: Callable[[], float] = monotonic):
+    def __init__(
+        self, root: Path | None = None, *, clock: Callable[[], float] = monotonic,
+        running_timeout: float | None = None,
+    ):
         self._root = root if root is not None else Path(gettempdir()) / "donapt-assessments"
         self._root.mkdir(parents=True, mode=0o700, exist_ok=True)
         if self._root.is_symlink() or self._root.is_junction():
@@ -87,9 +119,10 @@ class EvaluationLifecycle:
         self._root = self._root.resolve()
         self._root_lock = _lock_workspace_root(self._root)
         self._clock = clock
+        self._running_timeout = running_timeout
         self._lock = Condition()
         self._sessions: dict[str, _Evaluation] = {}
-        self._start_requests: dict[str, dict[str, tuple[bytes, str | None, str]]] = {}
+        self._start_requests: dict[str, dict[str, tuple[bytes, str | None, str | None, int | None, str]]] = {}
         self._released_workspaces: set[Path] = set()
         self._pending_cleanup: set[Path] = set()
         self._cleaning = 0
@@ -108,6 +141,8 @@ class EvaluationLifecycle:
     def start(
         self, session_id: str, initial: InitialAssessmentInput, *, attempt_id: str | None = None,
         start_key: str | None = None,
+        evaluation_id: str | None = None, require_new: bool = False,
+        utc_offset_minutes: int | None = None,
     ) -> EvaluationSnapshot:
         """Start once for each request key or resume an evaluation from review."""
         if not session_id:
@@ -121,27 +156,38 @@ class EvaluationLifecycle:
             requests = self._start_requests.get(session_id, {})
             receipt = requests.get(start_key) if start_key is not None else None
             if receipt is not None:
-                saved_form, saved_attempt, evaluation_id = receipt
-                if (saved_form, saved_attempt) != (fingerprint, attempt_id):
-                    raise ValueError("This start request key was used with different data.")
-                return self._get(session_id, evaluation_id).snapshot()
+                saved_form, saved_attempt, saved_target, saved_offset, result_id = receipt
+                if (saved_form, saved_attempt, saved_target, saved_offset) != (
+                    fingerprint, attempt_id, evaluation_id, utc_offset_minutes,
+                ):
+                    raise StartKeyConflict("This start request key was used with different data.")
+                return self._get(session_id, result_id).snapshot()
             previous = self._sessions.get(session_id)
             if previous is not None:
                 self._expire(previous, self._clock())
                 previous = self._sessions.get(session_id)
+            if require_new and previous is not None:
+                raise StartConflict("The session already has an evaluation.")
             if attempt_id is not None:
-                if previous is None or previous.state == "abandoned":
-                    raise KeyError("Evaluation not found.")
+                if (previous is None or previous.state == "abandoned"
+                        or (evaluation_id is not None and previous.id != evaluation_id)):
+                    raise EvaluationNotFound("Evaluation not found.")
                 if previous.attempt_id != attempt_id:
+                    if evaluation_id is not None:
+                        raise StaleAttempt()
                     return previous.snapshot()
+                if evaluation_id is not None and previous.state == "cancelled" and previous.worker is not None:
+                    raise CancellationPending()
                 snapshot = self._retry_current(previous, initial, fingerprint)
             else:
                 if previous is not None and (previous.worker is not None
                                              or previous.state in ("running", "awaiting_clarification")):
-                    raise RuntimeError("The session already has an active evaluation.")
+                    raise StartConflict("The session already has an active evaluation.")
                 snapshot = self._start_new(session_id, initial, fingerprint, previous)
             if start_key is not None:
-                self._start_requests.setdefault(session_id, {})[start_key] = (fingerprint, attempt_id, snapshot.id)
+                self._start_requests.setdefault(session_id, {})[start_key] = (
+                    fingerprint, attempt_id, evaluation_id, utc_offset_minutes, snapshot.id,
+                )
             return snapshot
 
     def retry(
@@ -161,11 +207,11 @@ class EvaluationLifecycle:
     ) -> EvaluationSnapshot:
         """Apply the same rules to a retry or a submission from review."""
         if entry.state == "abandoned":
-            raise KeyError("Evaluation not found.")
+            raise EvaluationNotFound("Evaluation not found.")
         changed = fingerprint is not None and fingerprint != entry.form_fingerprint
         if entry.worker is not None or entry.state in ("running", "awaiting_clarification"):
             if changed:
-                raise RuntimeError("The session already has an active evaluation.")
+                raise StartConflict("The session already has an active evaluation.")
             return entry.snapshot()
         if initial is not None and fingerprint is not None and (changed or entry.state == "cancelled"):
             return self._start_new(entry.session_id, initial, fingerprint, entry)
@@ -210,11 +256,16 @@ class EvaluationLifecycle:
         with self._update():
             return self._get(session_id, evaluation_id).snapshot()
 
-    def touch(self, session_id: str, evaluation_id: str) -> EvaluationSnapshot:
+    def touch(
+        self, session_id: str, evaluation_id: str, *,
+        states: tuple[EvaluationState, ...] | None = None,
+        include_pending_cancellation: bool = False,
+    ) -> EvaluationSnapshot:
         """Update the last activity time and return the evaluation snapshot."""
         with self._update():
             entry = self._get(session_id, evaluation_id)
-            entry.last_activity = self._clock()
+            if states is None or entry.state in states or (include_pending_cancellation and entry.cancellation_pending):
+                entry.last_activity = self._clock()
             return entry.snapshot()
 
     def review(self, session_id: str, evaluation_id: str) -> Mapping[str, FormValue]:
@@ -243,7 +294,7 @@ class EvaluationLifecycle:
                 return entry.snapshot()
             if (entry.state != "awaiting_clarification" or entry.clarification_id != clarification_id
                     or entry.worker is not None or entry.workflow is None):
-                raise RuntimeError("This clarification is no longer pending.")
+                raise ClarificationConflict("This clarification is no longer pending.")
             entry.workflow.apply_clarification(choice, model)
             entry.clarification_id = None
             entry.model_options = ()
@@ -252,13 +303,17 @@ class EvaluationLifecycle:
             self._launch(entry)
             return entry.snapshot()
 
-    def cancel(self, session_id: str, evaluation_id: str, *, attempt_id: str) -> EvaluationSnapshot:
+    def cancel(
+        self, session_id: str, evaluation_id: str, *, attempt_id: str, return_finished: bool = False,
+    ) -> EvaluationSnapshot:
         """Cancel only the attempt the user saw."""
         with self._update():
             entry = self._get(session_id, evaluation_id)
             if attempt_id != entry.attempt_id:
                 return entry.snapshot()
             if entry.state not in ("running", "awaiting_clarification", "cancelled"):
+                if return_finished:
+                    return entry.snapshot()
                 raise RuntimeError("This evaluation is no longer running.")
             if entry.state != "cancelled":
                 entry.last_activity = self._clock()
@@ -341,11 +396,14 @@ class EvaluationLifecycle:
         """Retrieve a non-expired evaluation belonging to the specified session."""
         entry = self._sessions.get(session_id)
         if entry is None or entry.id != evaluation_id or self._expire(entry, self._clock()):
-            raise KeyError("Evaluation not found.")
+            raise EvaluationNotFound("Evaluation not found.")
         return entry
 
     def _expire(self, entry: _Evaluation, now: float) -> bool:
-        lifetime = _EXPIRY_SECONDS.get(entry.state)
+        if entry.state == "running" or entry.cancellation_pending:
+            lifetime = self._running_timeout
+        else:
+            lifetime = _EXPIRY_SECONDS.get(entry.state)
         if lifetime is None or now - entry.last_activity < lifetime:
             return False
         self._stop(entry, "abandoned")
@@ -391,6 +449,8 @@ class EvaluationLifecycle:
             with self._update():
                 entry.worker = None
                 if entry.stop.is_set():
+                    if entry.state == "cancelled":
+                        entry.last_activity = self._clock()
                     self._release(entry)
                 elif failed:
                     self._finish(entry, "failed", "Something went wrong")

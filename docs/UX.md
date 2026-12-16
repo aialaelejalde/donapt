@@ -1,6 +1,6 @@
 # Donapt — UX Design Specification
 
-**Version:** 1.1 — 12 December 2026 
+**Version:** 1.2 — 16 December 2026 
 **Status:** Approved UX decisions. 
 **Scope:** User flow, navigation, form behavior, assessment processing, report interaction, error handling, and final English interface text.
 
@@ -28,6 +28,9 @@ Welcome page → Medical equipment → Receiving facility → Review information
 - When the user confirms that they want to leave the assessment, clear its form and report data and stop any active processing.
 - Starting a new assessment clears the previous form and report data.
 - Do not provide assessment history or recovery of an abandoned assessment.
+- Allow only one open assessment per browser session.
+- Do not allow another tab to access, modify, replace or abandon the open assessment.
+- If the temporary server session expires, clear all assessment information and return to the welcome page when the expiration is detected.
 
 ## 2. Navigation
 
@@ -90,6 +93,9 @@ Show the progress indicator on the three form screens only.
 - Display the internal value `Unknown` as `I don't know` in the form and review. Keep its meaning in the assessment unchanged.
 - Keep important help text visible below the related field. A placeholder is not a replacement for help text.
 - Text areas start with four visible lines and can be resized vertically by the user.
+- Limit Manufacturer, Model and City or region to 200 characters each.
+- Limit each additional information field to 5,000 characters.
+- Do not truncate entered text silently.
 
 ### 3.2. Step 1 — Medical equipment
 
@@ -277,7 +283,10 @@ Show these required questions in order. Each uses Yes / No / I don't know.
 - Cancel assessment opens the Stop assessment confirmation from Section 7.6.
 - If the user selects Cancel in the modal, close it and continue processing.
 - If the user selects Stop, stop starting new processing operations. An operation already in progress may finish if it cannot be stopped safely.
-- Remove temporary processing files and partial results when safe. Keep the current form information and return to Review information.
+- Keep the confirmation modal open while cancellation is in progress. Disable both buttons and show an inline spinner with `Cancelling assessment...` on the Stop button.
+- Remove temporary processing files and partial results when safe. Keep the current form information.
+- When the previous processing attempt has ended, close the modal and return to Review information automatically.
+- If the assessment finishes before cancellation takes effect, close the confirmation modal automatically and display the corresponding result.
 - Starting again from Review information begins a new processing run from the beginning. Do not reuse partial results from the stopped run.
 - A browser exit or confirmed return to the welcome page abandons the assessment instead of keeping the form for a retry.
 
@@ -295,6 +304,7 @@ When the technical workflow needs the user to confirm the equipment model or ver
 - Continue resumes the assessment automatically without another review step.
 - If the user provides another model or version, start a new document search for the corrected information.
 - If the user selects I don't know, keep the main model. Assess only requirements confirmed as common to the relevant variants. Mark variant-specific requirements Not confirmed. Include a recommendation to check the equipment label when the exact variant remains unknown.
+- Limit Full model name to 200 characters.
 - If the model or sufficient usable documentation cannot be identified, apply the Unable to assess rules.
 - Apply the same abandonment rules as during active processing if the user leaves this screen.
 
@@ -485,8 +495,11 @@ Show the logo, title, description, main button, and notice in a single centered 
 | Description | Donapt provides a preliminary technical assessment of the compatibility between a medical device and the conditions of the receiving healthcare facility. |
 | Primary button | Start assessment |
 | Notice | This assessment does not replace professional inspection or equipment safety checks. |
+| Open assessment warning | An assessment is already open in another tab. Please return to that tab. |
 
-Start assessment opens Medical equipment with an empty form. Provide instructions in the relevant form step, not in a separate welcome-page guide, tutorial, or FAQ.
+Start assessment opens Medical equipment with an empty form. If an assessment is already open in another tab, keep the user on the welcome page and show the warning below the button. Keep the button enabled.
+
+Provide instructions in the relevant form step, not in a separate welcome-page guide, tutorial, or FAQ.
 
 ### 7.2. Form step instructions
 
@@ -505,6 +518,8 @@ Show the following step title and instruction on each form screen. Use the progr
 | Required field or answer missing | This field is required. |
 | Invalid voltage or frequency | Enter a number greater than 0. |
 | Location cannot be confirmed or location service fails | We could not confirm this location. You can continue, but some conditions may not be assessed. |
+| Text exceeds the 200-character limit | Enter no more than 200 characters. |
+| Text exceeds the 5,000-character limit | Enter no more than 5,000 characters. |
 
 ### 7.4. Model clarification text
 
@@ -518,6 +533,7 @@ Show the following step title and instruction on each form screen. Use the progr
 | Additional field help | Enter the full model name shown on the equipment label, including its variant or version. |
 | Additional field empty | This field is required. |
 | Additional field equivalent to any previously entered or selected model | Please enter a more specific model or version, or select “I don't know”. |
+| Additional field exceeds the character limit | Enter no more than 200 characters. |
 | Primary action | Continue |
 
 ### 7.5. Required report notice

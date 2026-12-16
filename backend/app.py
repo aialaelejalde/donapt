@@ -3,10 +3,115 @@ Initializes the donapt web application and connects its backend
 components with the web interface.
 """
 
+import asyncio
+import logging
+import os
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-from backend.workflow.lifecycle import EvaluationLifecycle
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
+
+from backend.web.forms import APIError, validation_error
+from backend.web.routes import router
+from backend.web.sessions import COOKIE, BrowserSessions, IDLE_TIMEOUT
+from backend.workflow.lifecycle import EvaluationLifecycle, EvaluationNotFound
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def start_backend(temporary_root: Path | None = None) -> EvaluationLifecycle:
     return EvaluationLifecycle(temporary_root)
+
+
+def create_app(
+    *, origin: str | None = None, temporary_root: Path | None = None, clock: Callable[[], float] = monotonic,
+) -> FastAPI:
+    """Create the same-origin HTTP application for a single server process."""
+    origin = origin if origin is not None else os.environ.get("DONAPT_ORIGIN", "")
+    parsed = urlsplit(origin)
+    if parsed.scheme != "https" or not parsed.hostname or origin != f"https://{parsed.netloc}" or parsed.username:
+        raise ValueError("Configure DONAPT_ORIGIN as an HTTPS origin without a trailing slash.")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        manager = EvaluationLifecycle(temporary_root, clock=clock, running_timeout=IDLE_TIMEOUT)
+        sessions = BrowserSessions(manager, clock)
+        app.state.sessions = sessions
+        sweeper = asyncio.create_task(_sweep_sessions(sessions))
+        try:
+            yield
+        finally:
+            sweeper.cancel()
+            with suppress(asyncio.CancelledError):
+                await sweeper
+            await run_in_threadpool(manager.close)
+            del app.state.sessions
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
+                  redirect_slashes=False)
+    app.include_router(router)
+
+    @app.get("/", include_in_schema=False)
+    def welcome(request: Request):
+        sessions = request.app.state.sessions
+        response = Response(status_code=204)
+        if not sessions.valid_cookie(request.cookies.get(COOKIE)):
+            response.set_cookie(COOKIE, sessions.issue_cookie(), secure=True, httponly=True, samesite="lax", path="/")
+        return response
+
+    @app.middleware("http")
+    async def protect(request: Request, call_next):
+        request_id = uuid4().hex
+        request.state.request_id = request_id
+        try:
+            supplied = request.headers.getlist("Origin")
+            if (supplied and supplied != [origin]) or (request.method == "POST" and supplied != [origin]):
+                raise APIError(403, "invalid_origin")
+            response = await call_next(request)
+        except APIError as error:
+            response = _error(request, error)
+        except EvaluationNotFound:
+            response = _error(request, APIError(404, "not_found"))
+        except Exception as error:
+            _LOGGER.error("API request failed: request_id=%s error=%s", request_id, type(error).__name__)
+            response = _error(request, APIError(500, "internal_error"))
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Request-Id"] = request_id
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, error: RequestValidationError):
+        return _error(request, validation_error(error.errors()))
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, error: HTTPException):
+        code = {404: "not_found", 405: "method_not_allowed", 429: "rate_limited",
+                503: "temporarily_unavailable"}.get(error.status_code, "http_error")
+        response = _error(request, APIError(error.status_code, code))
+        if error.headers:
+            response.headers.update(error.headers)
+        return response
+
+    return app
+
+
+async def _sweep_sessions(sessions: BrowserSessions) -> None:
+    """Remove expired sessions every 60 seconds."""
+    while True:
+        await asyncio.sleep(60)
+        await run_in_threadpool(sessions.expire)
+
+
+def _error(request: Request, error: APIError) -> JSONResponse:
+    data = {"code": error.code, "request_id": request.state.request_id}
+    if error.fields:
+        data["field_errors"] = error.fields
+    return JSONResponse({"error": data}, status_code=error.status)

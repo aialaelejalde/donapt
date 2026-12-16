@@ -1,6 +1,6 @@
 # Donapt — UI Design Specification
 
-**Version:** 1.3 — 04 December 2026  
+**Version:** 1.4 — 16 December 2026  
 **Status:** Approved visual design.  
 **Scope:** Colors, typography, layout, components, responsive design, interaction states, motion, and visual accessibility.
 
@@ -430,6 +430,7 @@ Display the equipment description below the grid as normal body text, outside th
 - Display location confirmation warnings near the location input using the existing warning alert style.
 - Display PDF generation or download errors next to the Download report action using an inline error message and icon.
 - Keep the existing report visible if PDF generation or download fails.
+- Display the open assessment warning as centered inline text below the Start assessment button and above the limitation notice. Use Inter 14 px / 400 and the attention color `#9A591B`, without a card or icon.
 
 ### 12.2. Modal windows
 
