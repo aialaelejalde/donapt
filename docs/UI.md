@@ -458,7 +458,7 @@ Display the equipment description below the grid as normal body text, outside th
 
 **Spinner for single actions:** diameter 24 px, stroke 2 px, color `#485A56`, track `#E2E5E1`. Rotate continuously every 900 ms, `linear`. With reduced motion, show it without rotation and keep a visible loading label.
 
-**Assessment processing:** Display a centered spinner with a visible page title and a secondary cancellation action. Do not display a percentage, estimated completion time or individual processing stages.
+**Assessment processing:** Display a centered spinner, a page title, a waiting message, and a secondary cancellation action. Style the message as Inter 14 px / 400, `#485A56`. Leave 12 px between title and message and 20 px between message and button. Do not display a progress percentage, countdown or individual processing stages.
 
 **Location search:** Temporarily replace the search icon inside the location field with a loading indicator. Keep the field layout stable. Provide an accessible loading announcement.
 

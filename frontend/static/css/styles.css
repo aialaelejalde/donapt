@@ -302,7 +302,8 @@ input:not([type=radio]):disabled { background: var(--surface-base); border-color
 }
 .failure { display: grid; justify-items: center; align-content: center; gap: var(--space-3); width: min(100%, 480px); min-height: 200px; padding: var(--space-12) var(--space-6); }
 .failure h1 { font-size: 1rem; line-height: 1.5rem; }
-.failure p { color: var(--text-secondary); font-size: .875rem; }
+.failure p, .processing-actions p { color: var(--text-secondary); font-size: .875rem; }
+.processing-actions p { margin-block: var(--space-3) var(--space-5); }
 .failure-icon > * { width: 32px; height: 32px; }
 .failure-actions {
     display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; max-width: 100%;

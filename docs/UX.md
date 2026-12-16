@@ -274,8 +274,8 @@ Show these required questions in order. Each uses Yes / No / I don't know.
 - Disable Start assessment immediately after the user selects it. While starting, show `Starting assessment...`.
 - Prevent repeated clicks or duplicate requests from starting more than one assessment for the same action.
 - Open a separate processing screen with the standard header and centered content.
-- Show a spinner, the title `Assessment in progress`, and the secondary action `Cancel assessment`.
-- Do not show a description, percentage, estimated completion time, processing stages, search results, provider details, or internal checks.
+- Show a spinner, the title `Assessment in progress`, the message `Please wait until the assessment is complete. This may take 10–15 minutes.`, and the secondary action `Cancel assessment`.
+- Do not show a progress percentage, a countdown, processing stages, search results, provider details, or internal checks.
 - Keep the loading indication visible while work is active. Follow the reduced-motion rules in the UI specification.
 
 ### 4.2. Cancel an assessment
