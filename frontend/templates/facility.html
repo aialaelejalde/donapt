@@ -1,1 +1,39 @@
 <!-- Displays the form for collecting receiving facility information. -->
+<template id="view-facility">
+  <section class="form-page">
+    <h1 tabindex="-1">Receiving facility</h1>
+    <div data-progress="2"></div>
+    <p class="instruction">Provide information about the location and available resources of the receiving healthcare facility.</p>
+    <form novalidate class="fields">
+      <section class="card fields">
+        <h2>Location</h2>
+        <div class="paired">
+          <div class="field"><label for="country">Country</label><input id="country" name="country" placeholder="Select a country" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="country-options" required><ul id="country-options" class="options" role="listbox" hidden></ul></div>
+          <div class="field">
+            <label for="locality">City or region</label>
+            <div class="input-affix"><input id="locality" name="locality" placeholder="Search for a city or region" autocomplete="off" data-limit="200" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="locality-options" required disabled><span id="search-icon" aria-hidden="true"></span></div>
+            <ul id="locality-options" class="options" role="listbox" hidden></ul>
+            <span id="search-status" class="sr-only" role="status"></span>
+            <p id="location-warning" class="field-warning" role="status" hidden>We could not confirm this location. You can continue, but some conditions may not be assessed.</p>
+          </div>
+        </div>
+      </section>
+      <section class="card fields"><h2>Power supply</h2>
+        <div data-question="electricity_supply"></div>
+        <div id="electricity-details" class="fields">
+          <div data-question="main_source"></div>
+          <div class="paired">
+            <div class="field"><label for="voltage">Supply voltage (optional)</label><div class="input-affix"><input id="voltage" name="voltage" inputmode="decimal" placeholder="e.g. 230" aria-describedby="voltage-unit"><span id="voltage-unit">V</span></div></div>
+            <div class="field"><label for="frequency">Supply frequency (optional)</label><div class="input-affix"><input id="frequency" name="frequency" inputmode="decimal" placeholder="e.g. 50" aria-describedby="frequency-unit"><span id="frequency-unit">Hz</span></div></div>
+          </div>
+          <div data-question="backup_power"></div>
+        </div>
+      </section>
+      <section class="card fields"><h2>Environmental control</h2><div data-question="indoor_temperature_control"></div><div data-question="indoor_humidity_control"></div></section>
+      <section class="card fields"><h2>Water and hygiene</h2><div data-question="clean_water"></div><div data-question="cleaning_disinfection"></div><div data-question="sterilization"></div></section>
+      <section class="card fields"><h2>Maintenance and staff</h2><div data-question="technical_maintenance"></div><div data-question="trained_staff"></div></section>
+      <section class="card fields"><h2>Additional information</h2><div class="field"><label for="facility_notes">Additional facility information (optional)</label><textarea id="facility_notes" name="facility_notes" rows="4" data-limit="5000" aria-describedby="facility-help"></textarea><p class="help" id="facility-help">Include any additional information that may be relevant to the assessment, such as available infrastructure, existing equipment or limitations at the facility.</p></div></section>
+      <div class="step-actions"><button type="button" class="secondary" data-action="back">Back</button><button>Continue</button></div>
+    </form>
+  </section>
+</template>

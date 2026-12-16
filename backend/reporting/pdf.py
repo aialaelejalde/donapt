@@ -15,6 +15,7 @@ from .report import AssessmentReport
 _ASSETS = Path(__file__).resolve().parents[1] / "assets"
 _LOGO = _ASSETS / "donapt-logo-dark.png"
 _LOGO_CONTENT = (203, 517, 1062, 742)  # Nontransparent bounds of the approved logo asset.
+_ENGLISH_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _STATUS_STYLE = {
     "Incompatible": "critical",
     "Potential risk": "warning",
@@ -107,7 +108,8 @@ def generate_pdf(report: AssessmentReport) -> tuple[str, bytes]:
         cropped.copy(logo, bounds)
         footer_font = assets.read_entry("Inter-Regular.ttf")
         header_font = pymupdf.Font(fontbuffer=footer_font)
-        date_label = f"Assessment date: {report.assessment_date.isoformat()}"
+        date = report.assessment_date
+        date_label = f"Assessment date: {date.day} {_ENGLISH_MONTHS[date.month - 1]} {date.year:04d}"
         date_size = 9
         logo_bottom = logo_area.y0 + (logo_area.height + logo_area.width * cropped.height / cropped.width) / 2
         date_bottom = min(header_font.glyph_bbox(ord(character)).y0 for character in date_label)

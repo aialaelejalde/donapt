@@ -1,1 +1,19 @@
 <!-- Displays the form for collecting medical equipment information. -->
+<template id="view-equipment">
+  <section class="form-page">
+    <h1 tabindex="-1">Medical equipment</h1>
+    <div data-progress="1"></div>
+    <p class="instruction">Enter information about the medical equipment to be donated.</p>
+    <form novalidate>
+      <div class="card fields">
+        <div class="paired">
+          <div class="field"><label for="manufacturer">Manufacturer</label><input id="manufacturer" name="manufacturer" placeholder="e.g. Mindray" data-limit="200" required></div>
+          <div class="field"><label for="model">Model</label><input id="model" name="model" placeholder="e.g. DP-50 Expert" data-limit="200" aria-describedby="model-help" required><p class="help" id="model-help">Enter the exact model, including its variant or version if known.</p></div>
+        </div>
+        <div data-question="equipment_condition"></div>
+        <div class="field"><label for="equipment_notes">Additional equipment information (optional)</label><textarea id="equipment_notes" name="equipment_notes" rows="4" data-limit="5000" aria-describedby="equipment-help"></textarea><p class="help" id="equipment-help">Include any additional information that may be relevant to the assessment, such as the year of manufacture, equipment label details, available accessories or maintenance history.</p></div>
+      </div>
+      <div class="step-actions"><button type="button" class="secondary" data-action="back">Back</button><button>Continue</button></div>
+    </form>
+  </section>
+</template>

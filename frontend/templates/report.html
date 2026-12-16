@@ -1,1 +1,14 @@
 <!-- Displays the assessment report and available user actions. -->
+<template id="view-report">
+  <article class="report">
+    <div class="report-heading">
+      <div class="heading-row">
+        <div><h1 tabindex="-1">Assessment report</h1><p id="report-location"></p></div>
+        <div><button data-action="download">Download report</button></div>
+      </div>
+      <p id="pdf-error" class="field-error report-download-error" role="alert" hidden><span data-icon="circle-alert"></span>The report could not be downloaded. Please try again.</p>
+    </div>
+    <div id="report-content" class="fields"></div>
+    <div class="report-end"><button data-action="new">New assessment</button></div>
+  </article>
+</template>

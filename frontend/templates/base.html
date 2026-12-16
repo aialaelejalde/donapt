@@ -1,1 +1,32 @@
 <!-- Defines the shared page structure and application header. -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Medical equipment donation assessment · donapt</title>
+  <link rel="stylesheet" href="/static/css/styles.css">
+  <link rel="icon" type="image/png" href="/assets/donapt-favicon.png">
+  <script type="module" src="/static/js/navigation.js"></script>
+</head>
+<body>
+  <header id="header" hidden>
+    <a href="/" id="home" aria-label="donapt"><span class="brand-logo"><img src="/assets/donapt-logo-light.png" alt="donapt"></span></a>
+  </header>
+  <main id="main">
+    <!-- landing -->
+  </main>
+  <!-- views -->
+  <dialog id="confirmation" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-description"></p>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" id="dismiss" autofocus>Cancel</button>
+      <button type="button" id="confirm"></button>
+    </div>
+  </dialog>
+  <template id="icon-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></template>
+  <template id="icon-circle-alert"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/></svg></template>
+  <template id="icon-wifi-off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 2 20 20M8.5 16.4a6 6 0 0 1 7 0M5 12.9a10 10 0 0 1 5.2-2.7m2.8-.2a10 10 0 0 1 6 2.9M2 9a15 15 0 0 1 2.7-2m4.2-1.6A15 15 0 0 1 22 9m-10 11h.01"/></svg></template>
+</body>
+</html>

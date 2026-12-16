@@ -1,4 +1,4 @@
-# Donapt — UX Design Specification
+# donapt — UX Design Specification
 
 **Version:** 1.2 — 16 December 2026 
 **Status:** Approved UX decisions. 
@@ -37,7 +37,7 @@ Welcome page → Medical equipment → Receiving facility → Review information
 ### 2.1. Header
 
 - The welcome page has no header.
-- All other screens have the fixed header with the Donapt logo as its only navigation element.
+- All other screens have the fixed header with the donapt logo as its only navigation element.
 - The logo opens the welcome page. If the current assessment would be lost and a confirmation is required, show the correct confirmation modal before leaving.
 - If the user cancels the confirmation, stay on the current screen without losing information.
 
@@ -92,7 +92,7 @@ Show the progress indicator on the three form screens only.
 - Optional text and number fields may remain empty. Hidden fields are not required. Do not use previously entered values from fields that are currently hidden in the assessment.
 - Display the internal value `Unknown` as `I don't know` in the form and review. Keep its meaning in the assessment unchanged.
 - Keep important help text visible below the related field. A placeholder is not a replacement for help text.
-- Text areas start with four visible lines and can be resized vertically by the user.
+- Text areas start with four visible lines and can be enlarged vertically. Four lines is the minimum height.
 - Limit Manufacturer, Model and City or region to 200 characters each.
 - Limit each additional information field to 5,000 characters.
 - Do not truncate entered text silently.
@@ -150,7 +150,7 @@ Show the following six cards in this order: Location, Power supply, Environmenta
 - Replace the search icon inside the field with a spinner while searching. Keep the field layout stable. Announce `Searching...` to assistive technology.
 - The user selects the correct suggestion. Do not select a location automatically, even if there is only one result.
 - Editing the locality text clears its previous geographic selection. Changing the country clears the locality text and its geographic selection. Keep the other facility answers.
-- If the location cannot be confirmed, including when no match is found or the location service fails, show the warning from Section 7.3 near the field.
+- Hide the warning while the user interacts with City or region or its suggestions. When the user leaves them, show the warning from Section 7.3 only if the field has text and no location is confirmed, including when no match is found or the location service fails. If the field is empty, apply only the normal required-field validation.
 - The user can continue with the entered country and locality text without geographic data. Do not require another confirmation. An empty locality field is still invalid.
 - Never invent coordinates or replace the entered location with another place. Follow the master document when geographic data are unavailable.
 
@@ -236,7 +236,7 @@ Show these required questions in order. Each uses Yes / No / I don't know.
 - After an error is shown, update it as the user corrects the answer. Remove the error when the field is valid.
 - Use the required-field and numeric error text in Section 7.3.
 - An optional number field is valid when empty. When filled, it must contain a number greater than 0 (integer or decimal).
-- Location suggestions and location warnings work during text entry, independently of form validation.
+- Location suggestions work during text entry, independently of form validation. The location warning is shown after leaving the field as described in Section 3.3.
 - An unconfirmed location is a warning, not a blocking validation error, if the required country and locality text are present.
 
 ### 3.5. Step 3 — Review information
@@ -392,7 +392,7 @@ Keep the technical categories in the following order, showing only those that ap
 ### 5.4. PDF download
 
 - Download report creates a PDF of the current report. PDF is the only download format.
-- Use white A4 pages, the Donapt logo, the assessment date, and page numbers, following the UI specification.
+- Use white A4 pages, the donapt logo, the assessment date, and page numbers, following the UI specification.
 - Keep the same validated content, section order, findings, statuses, recommendations, source links, and report notice as the web report. Do not run the technical assessment again to create the PDF.
 - Do not include navigation or interactive action buttons in the PDF.
 - Use the file name `donapt_<manufacturer>_<model>_YYYY-MM-DD.pdf`. Use safe file-name characters for the manufacturer and model values.
@@ -482,22 +482,31 @@ If the internet connection is lost during assessment, show a separate screen. It
 - Do not automatically restart the assessment. Individual processing operations may have their own bounded retry rules.
 - Prevent duplicate active processing requests.
 - An active model clarification is a pause, not a failed run. Continue on that screen resumes processing as defined in Section 4.3.
+- If the form has changed and the previous assessment is still active, cancel it and wait until it has stopped before starting a new assessment. Keep Start assessment disabled with `Starting assessment...` while waiting.
 
 ## 7. UX writing
 
 ### 7.1. Welcome page
 
-Show the logo, title, description, main button, and notice in a single centered layout, in that order. Use the large logo for light backgrounds and show the notice as normal centered text below the button.
+Show the logo, title, description, main button, and notice in a single centered layout, in that order. Use the large logo for light backgrounds and show the notice as centered secondary text below the button.
+
+Show `© {year} Aiala Elejalde` in a separate centered footer on the welcome page only. Use the browser's current local year.
 
 | Element | Text |
 |---|---|
 | Title | Medical equipment donation assessment |
-| Description | Donapt provides a preliminary technical assessment of the compatibility between a medical device and the conditions of the receiving healthcare facility. |
+| Description | donapt provides a preliminary technical assessment of the compatibility between a medical device and the conditions of the receiving healthcare facility. |
 | Primary button | Start assessment |
 | Notice | This assessment does not replace professional inspection or equipment safety checks. |
 | Open assessment warning | An assessment is already open in another tab. Please return to that tab. |
+| Unsupported browser warning | Please open donapt in an up-to-date web browser. |
+| Session opening error | Something went wrong. Please try again. |
 
 Start assessment opens Medical equipment with an empty form. If an assessment is already open in another tab, keep the user on the welcome page and show the warning below the button. Keep the button enabled.
+
+If the browser is not supported, disable Start assessment and display the unsupported browser warning below the button.
+
+If the session cannot be opened due to a technical or connection error, stay on the welcome page, display the error below Start assessment and enable the button again.
 
 Provide instructions in the relevant form step, not in a separate welcome-page guide, tutorial, or FAQ.
 
@@ -507,7 +516,7 @@ Show the following step title and instruction on each form screen. Use the progr
 
 | Title | Instruction |
 |---|---|
-| Medical equipment | Enter information about the medical equipment you want to donate. |
+| Medical equipment | Enter information about the medical equipment to be donated. |
 | Receiving facility | Provide information about the location and available resources of the receiving healthcare facility. |
 | Review information | Check the information you have provided before starting the assessment. |
 
@@ -520,6 +529,7 @@ Show the following step title and instruction on each form screen. Use the progr
 | Location cannot be confirmed or location service fails | We could not confirm this location. You can continue, but some conditions may not be assessed. |
 | Text exceeds the 200-character limit | Enter no more than 200 characters. |
 | Text exceeds the 5,000-character limit | Enter no more than 5,000 characters. |
+| Other invalid field value | Please check this answer. |
 
 ### 7.4. Model clarification text
 

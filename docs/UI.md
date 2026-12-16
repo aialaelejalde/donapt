@@ -1,4 +1,4 @@
-# Donapt — UI Design Specification
+# donapt — UI Design Specification
 
 **Version:** 1.4 — 16 December 2026  
 **Status:** Approved visual design.  
@@ -70,7 +70,7 @@ Use both text and an icon to show a status. Never use color alone. Only badges g
 | Section heading | Plus Jakarta Sans | 18 px | 600 | 24 px | `#1C2421` |
 | Standard card heading | Plus Jakarta Sans | 16 px | 600 | 24 px | `#1C2421` |
 | Body text and questions | Inter | 16 px | 400 / 500 | 24 px | `#1C2421` |
-| Input label | Inter | 14 px | 500 | 20 px | `#1C2421` |
+| Input label | Inter | 16 px | 500 | 24 px | `#1C2421` |
 | Secondary text, help, placeholder | Inter | 14 px | 400 | 20 px | `#485A56` |
 | Button text | Inter | 14 px | 600 | 20 px | By component |
 | Technical data label | Inter | 14 px | 400 | 20 px | `#485A56` |
@@ -98,7 +98,7 @@ Use this scale: 4, 8, 12, 16, 20, 24, 32, 48, 64 px.
 | Input label to field | 8 px |
 | Question to radio choices | 12 px |
 | Between questions | 24 px |
-| Between radio choices | 24 px |
+| Between radio choices: vertical / horizontal | 0 / 24 px |
 | Progress segment gap | 4 px |
 | Technical data block gap | 8 px |
 | Document-link icon/text gap | 8 px |
@@ -138,7 +138,9 @@ Cards are not interactive and do not change their shadow on hover. Shadows must 
 
 **Welcome page:** Use the canvas background without the fixed header or navigation. Center the logo, page title, description, primary action and limitation notice horizontally and vertically within the available viewport. Keep the content in a single centered column. Allow vertical scrolling when the content does not fit, especially on small screens or at increased text zoom.
 
-Display the limitation notice as normal centered text below the primary action, without a separate card, alert background or decorative border.
+Use 16 px from the logo to the title, 12 px from the title to the description, and 32 px from the description to the primary button. Display the limitation notice as centered secondary text 16 px below the button when no warning or error is shown, without a separate card, alert background or decorative border. When a warning or error is shown, place it 8 px below the button, followed by the limitation notice.
+
+Show the Home-only copyright footer centered below and separate from the main content. Use Inter 12 px / 400 with a 16 px line height, color `#485A56`, and a 24 px bottom margin. Keep the footer in the page flow so that it does not overlap content on small screens.
 
 ## 6. Header
 
@@ -205,7 +207,7 @@ Use only primary and secondary button styles.
 - Keep selected graphics basalt on hover and pressed; do not hide the selected state.
 - Hit area for each choice: at least 44 × 44 px. State transition: 180 ms. Keyboard focus as in §7.
 - For Yes / No / I don't know questions: place the question above one horizontal radio row. Wrap options on small screens.
-- Question: Inter 16 px / 500. Gap to choices: 12 px. Between choices: 24 px. Between questions: 24 px.
+- Question: Inter 16 px / 500. Gap to choices: 12 px. Between choices: 0 px in vertical groups and 24 px in horizontal groups. Between questions: 24 px.
 - Display longer radio groups, including equipment condition, electricity supply, main electricity source and model clarification options, vertically on all screen sizes.
 
 ## 9. Forms and inputs
@@ -225,7 +227,7 @@ Use only primary and secondary button styles.
 ### 9.2. Text fields and other inputs
 
 - Standard field: 44 px high, `#FFFFFF` background, 4 px radius, 12 px horizontal padding, Inter 16 px text.
-- Label: Inter 14 px / 500 above the field; gap 8 px.
+- Label: Inter 16 px / 500 with a 24 px line height above the field; gap 8 px.
 - Help text and placeholder: `#485A56`, Inter 14 px. Normal entered text: `#1C2421`.
 
 | State | Background | Border | Text |
@@ -239,7 +241,7 @@ Use only primary and secondary button styles.
 - Keyboard focus also uses the 2 px outside outline in §7, so focus stays clear without changing an error border.
 - Disabled fields are not editable and have no hover effect.
 - Keep help text and error messages at 14 px or more.
-- Multiline text areas initially display four lines of text and allow vertical resizing.
+- Multiline text areas initially display four lines of text. Allow vertical resizing without reducing the height below four lines.
 - Display persistent contextual help below the relevant field. Placeholders must not be the only source of essential instructions.
 - Show voltage and frequency units inside their corresponding input controls, aligned to the right.
 - Reserve space inside the location search input for its search or loading icon.
@@ -259,7 +261,7 @@ Use only primary and secondary button styles.
 ### 9.5. Review layout
 
 - Use two white section cards: Medical equipment and Receiving facility.
-- Divide the Receiving facility card into its six existing sections.
+- Divide the Receiving facility card into its six existing sections, with 32 px between them and 16 px below each section title.
 - Place the Edit action next to each main card heading, using the secondary button style.
 - Display field labels and values as summary rows.
 - Keep labels and values on the same row when space permits. Stack them vertically on narrow screens.
@@ -302,6 +304,7 @@ Use a separate white card for Equipment overview, Assessment summary, Recommende
 
 Display the Compatibility assessment heading outside the category cards. Each applicable technical category has its own white card.
 
+- Use 18 px for technical category headings and 16 px for their finding headings.
 - All result cards: `#FFFFFF`, 1 px `#D3D7D2` border, 8 px radius, base shadow, 24 px desktop/tablet or 16 px mobile padding.
 - Gap between major report sections: 24 px.
 - Each group stays in one card. Do not create a separate card for each check.
@@ -390,9 +393,10 @@ Display the equipment description below the grid as normal body text, outside th
 
 #### Header and footer
 
-- Repeat the same header on every page, with the dark Donapt logo on the left, the assessment date on the right and a thin divider below.
+- Repeat the same header on every page, with the dark donapt logo on the left, the assessment date on the right and a thin divider below.
+- Display the date as day, abbreviated English month, and four-digit year (e.g. `16 Dec 2026`), regardless of the server locale. Keep the date in the PDF filename in ISO format (`YYYY-MM-DD`).
 - Keep the header separate from the body content.
-- Use a thin line above the footer, with gray text: `Generated by Donapt` on the left and `Page X of Y` on the right.
+- Use a thin line above the footer, with gray text: `Generated by donapt` on the left and `Page X of Y` on the right.
 
 #### Compatibility findings and assessment result
 
@@ -421,16 +425,11 @@ Display the equipment description below the grid as normal body text, outside th
 
 ### 12.1. Alerts inside a page
 
-- White background, 1 px `#D3D7D2` outer border, 8 px radius.
-- 5 px vertical status bar on the left.
-- Icon 20 px; title Inter 16 px / 600; body Inter 14 px / 400, `#485A56`.
-- Icon-to-content gap 12 px; title-to-body gap 8 px; inner padding 16 px; gap between alerts 12 px.
-- Use §2.3 for icon/title/left-bar color. Error: `#B91C1C`; attention: `#9A591B`.
-- Do not fill the whole alert with status color. Use an icon and text as well as the bar.
-- Display location confirmation warnings near the location input using the existing warning alert style.
-- Display PDF generation or download errors next to the Download report action using an inline error message and icon.
+- Display the location confirmation warning in the inline field-error layout, using `#9A591B` and a 16 px Lucide `triangle-alert` icon. Show it only after the user leaves the field and its suggestions with nonempty, unconfirmed text.
+- Display PDF generation or download errors below Download report without moving the button. Size the inline message independently of the button, up to 480 px wide, and allow the 14 px text to wrap on narrow screens. Keep the icon at 16 × 16 px without shrinking.
 - Keep the existing report visible if PDF generation or download fails.
-- Display the open assessment warning as centered inline text below the Start assessment button and above the limitation notice. Use Inter 14 px / 400 and the attention color `#9A591B`, without a card or icon.
+- Display the open assessment and unsupported browser warnings as centered inline text below the Start assessment button and above the limitation notice. Use Inter 14 px / 400 and the attention color `#9A591B`, with a 16 px Lucide `triangle-alert` icon.
+- Display the session opening error in the same position and style as the welcome page warnings, using the error color `#B91C1C`.
 
 ### 12.2. Modal windows
 
@@ -446,13 +445,13 @@ Display the equipment description below the grid as normal body text, outside th
 
 ### 12.3. Assessment failure screens
 
-- Use a centered white card with a 1 px `#D3D7D2` border and 8 px radius.
-- Padding: 24 px; suggested minimum height: 200 px.
+- Use a centered white card up to 480 px wide, constrained to the available space, with a 1 px `#D3D7D2` border and 8 px radius.
+- Padding: 48 px vertically and 24 px horizontally; suggested minimum height: 200 px.
 - Use a 32 px Lucide status icon.
 - Title: Plus Jakarta Sans 16 px / 600, `#1C2421`.
 - Description: Inter 14 px, `#485A56`.
 - Center the icon, title, explanation and action buttons.
-- When two actions are present, keep the secondary action on the left and the primary action on the right. Allow the buttons to wrap on narrow screens.
+- Stack the actions vertically, centered, with the primary action above the secondary action. Both buttons match the width of the wider action.
 - Use this structure for the unable to assess, unexpected error and connection lost screens.
 
 ### 12.4. Loading states
@@ -463,7 +462,7 @@ Display the equipment description below the grid as normal body text, outside th
 
 **Location search:** Temporarily replace the search icon inside the location field with a loading indicator. Keep the field layout stable. Provide an accessible loading announcement.
 
-**Loading buttons:** Display an inline spinner and temporarily disable the action while its request is being processed.
+**Loading buttons:** Display a 16 px inline spinner with the same 2 px stroke, colors, and continuous 900 ms rotation as the standard spinner. Temporarily disable the action while its request is being processed.
 
 ## 13. Motion and transitions
 
@@ -588,7 +587,7 @@ The tokens are shared values. The component rules above define where to use each
 
 ## 16. Logo: two color versions
 
-Keep two color versions of the same Donapt logo.
+Keep two color versions of the same donapt logo.
 
 | Version | Main logo text | Accent | Use | Suggested file |
 |---|---|---|---|---|
@@ -597,6 +596,7 @@ Keep two color versions of the same Donapt logo.
 
 - The header uses only the light logo for dark backgrounds, at most 32 px high, with automatic proportional width.
 - The welcome page uses the dark logo for light backgrounds, centered horizontally and displayed larger than the header logo.
-- Adapt the welcome-page logo size to the available viewport while preserving its proportions.
+- Adapt the welcome-page logo size to the available viewport while preserving its proportions. Limit its width to 256 px.
 - The PDF report uses the dark logo for light backgrounds.
 - Select the logo version according to its background. Do not animate the logo on opening or navigation.
+- Use `donapt-favicon.png` as the browser favicon.

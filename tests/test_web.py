@@ -91,7 +91,7 @@ def submission():
 
 
 def _open(client):
-    client.get("/")
+    client.get("/", headers={"X-Donapt-Bootstrap": "1"})
     headers = {"Origin": ORIGIN, "X-Tab-Id": uuid4().hex}
     response = client.post(f"{API}/session", headers=headers)
     assert response.status_code == 201
@@ -146,7 +146,17 @@ def test_session_checks_tab_origin_and_csrf_and_limits_abandonment_to_matching_i
 
 def test_welcome_sets_secure_host_only_cookie_without_opening_session(web):
     client, state = web
-    response = client.get("/")
+    page = client.get("/")
+    assert page.status_code == 200 and "set-cookie" not in page.headers
+    assert "Medical equipment donation assessment" in page.text
+    assert 'id="view-equipment"' in page.text and 'id="view-error"' in page.text
+    assert client.get("/static/js/navigation.js").status_code == 200
+    assert client.get("/assets/donapt-logo-dark.png").status_code == 200
+    favicon_path = "/assets/donapt-favicon.png"
+    assert f'rel="icon" type="image/png" href="{favicon_path}"' in page.text
+    assert client.get(favicon_path).content.startswith(b"\x89PNG\r\n\x1a\n")
+    response = client.get("/", headers={"X-Donapt-Bootstrap": "1"})
+    assert response.status_code == 204
     cookie = response.headers["Set-Cookie"]
     assert cookie.startswith(COOKIES + "=")
     assert {"secure", "httponly", "samesite=lax", "path=/"} <= {
@@ -154,7 +164,7 @@ def test_welcome_sets_secure_host_only_cookie_without_opening_session(web):
     }
     assert response.headers["Cache-Control"] == "no-store"
     assert state.sessions.find(client.cookies.get(COOKIES)) is None
-    assert "set-cookie" not in client.get("/").headers
+    assert "set-cookie" not in client.get("/", headers={"X-Donapt-Bootstrap": "1"}).headers
 
 
 def test_session_rejects_missing_or_tampered_browser_cookie(web):
@@ -162,7 +172,7 @@ def test_session_rejects_missing_or_tampered_browser_cookie(web):
     headers = {"Origin": ORIGIN, "X-Tab-Id": uuid4().hex}
     path = f"{API}/session"
     assert client.post(path, headers=headers).status_code == 403
-    client.get("/")
+    client.get("/", headers={"X-Donapt-Bootstrap": "1"})
     valid = client.cookies.get(COOKIES)
     tampered = valid[:-1] + ("0" if valid[-1] != "0" else "1")
     client.cookies.clear()
@@ -174,7 +184,7 @@ def test_session_rejects_missing_or_tampered_browser_cookie(web):
 @pytest.mark.parametrize("same_tab", [True, False])
 def test_session_admits_only_one_interaction_when_tabs_open_concurrently(web, same_tab):
     client, _ = web
-    client.get("/")
+    client.get("/", headers={"X-Donapt-Bootstrap": "1"})
     first_tab = uuid4().hex
     second_tab = first_tab if same_tab else uuid4().hex
     barrier = Barrier(2)

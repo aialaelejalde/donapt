@@ -1,1 +1,15 @@
 <!-- Displays the equipment model and variant clarification options. -->
+<template id="view-clarification">
+  <section class="centered-screen">
+    <h1 tabindex="-1">Confirm equipment model</h1>
+    <p class="instruction">Please select the exact model or version of your equipment.</p>
+    <form novalidate class="card fields clarification">
+      <fieldset id="model-options"><legend class="sr-only">Confirm equipment model</legend></fieldset>
+      <div id="other-model" class="field" hidden>
+        <label for="full-model">Full model name</label><input id="full-model" name="full_model" data-limit="200" aria-describedby="full-model-help" required>
+        <p id="full-model-help" class="help">Enter the full model name shown on the equipment label, including its variant or version if known.</p>
+      </div>
+      <button>Continue</button>
+    </form>
+  </section>
+</template>

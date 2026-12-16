@@ -205,11 +205,11 @@
   },
   {
     "code": "CG",
-    "name": "Congo - Brazzaville"
+    "name": "Republic of the Congo"
   },
   {
     "code": "CD",
-    "name": "Congo - Kinshasa"
+    "name": "Democratic Republic of the Congo"
   },
   {
     "code": "CK",
@@ -401,7 +401,7 @@
   },
   {
     "code": "HK",
-    "name": "Hong Kong SAR China"
+    "name": "Hong Kong"
   },
   {
     "code": "HU",
@@ -517,7 +517,7 @@
   },
   {
     "code": "MO",
-    "name": "Macao SAR China"
+    "name": "Macao"
   },
   {
     "code": "MG",
@@ -601,7 +601,7 @@
   },
   {
     "code": "MM",
-    "name": "Myanmar (Burma)"
+    "name": "Myanmar"
   },
   {
     "code": "NA",
@@ -677,7 +677,7 @@
   },
   {
     "code": "PS",
-    "name": "Palestinian Territories"
+    "name": "Palestine"
   },
   {
     "code": "PA",

@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
@@ -25,6 +26,7 @@ from backend.web.sessions import COOKIE, BrowserSessions, IDLE_TIMEOUT
 from backend.workflow.lifecycle import EvaluationLifecycle, EvaluationNotFound
 
 _LOGGER = logging.getLogger(__name__)
+_FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
 
 def start_backend(temporary_root: Path | None = None) -> EvaluationLifecycle:
@@ -58,9 +60,14 @@ def create_app(
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
                   redirect_slashes=False)
     app.include_router(router)
+    app.mount("/static", StaticFiles(directory=_FRONTEND / "static"), name="static")
+    app.mount("/assets", StaticFiles(directory=Path(__file__).resolve().parent / "assets"), name="assets")
+    welcome_html = _welcome_html()
 
     @app.get("/", include_in_schema=False)
     def welcome(request: Request):
+        if request.headers.get("X-Donapt-Bootstrap") != "1":
+            return HTMLResponse(welcome_html)
         sessions = request.app.state.sessions
         response = Response(status_code=204)
         if not sessions.valid_cookie(request.cookies.get(COOKIE)):
@@ -101,6 +108,16 @@ def create_app(
         return response
 
     return app
+
+
+def _welcome_html() -> str:
+    """Assemble local HTML fragments without a runtime template dependency."""
+    templates = _FRONTEND / "templates"
+    base = (templates / "base.html").read_text(encoding="utf-8")
+    landing = (templates / "landing.html").read_text(encoding="utf-8")
+    views = ("equipment", "facility", "review", "processing", "clarification", "error", "report", "report_content")
+    fragments = "\n".join((templates / f"{view}.html").read_text(encoding="utf-8") for view in views)
+    return base.replace("<!-- landing -->", landing).replace("<!-- views -->", fragments)
 
 
 async def _sweep_sessions(sessions: BrowserSessions) -> None:

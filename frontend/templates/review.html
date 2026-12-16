@@ -1,1 +1,13 @@
 <!-- Displays the entered information for review and editing before assessment. -->
+<template id="view-review">
+  <section class="form-page">
+    <h1 tabindex="-1">Review information</h1>
+    <div data-progress="3"></div>
+    <p class="instruction">Check the information you have provided before starting the assessment.</p>
+    <div class="fields">
+      <section class="card"><div class="heading-row"><h2>Medical equipment</h2><button class="secondary" data-action="edit-equipment" aria-label="Edit Medical equipment">Edit</button></div><dl id="equipment-review"></dl></section>
+      <section class="card"><div class="heading-row"><h2>Receiving facility</h2><button class="secondary" data-action="edit-facility" aria-label="Edit Receiving facility">Edit</button></div><div id="facility-review" class="fields"></div></section>
+    </div>
+    <div class="step-actions"><button class="secondary" data-action="back">Back</button><button data-action="start">Start assessment</button></div>
+  </section>
+</template>
