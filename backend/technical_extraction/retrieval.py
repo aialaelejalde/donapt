@@ -16,10 +16,11 @@ from time import monotonic
 import pymupdf
 
 from backend.document_search.collection import AuthorizedDocument
-from backend.integrations import temporary_process
+from backend.integrations import pdf_isolation
 from backend.integrations.temporary_process import WorkerError, run_timed as _run_timed
 from backend.settings import (
     TECHNICAL_BM25_TIMEOUT, TECHNICAL_INPUT_TOKENS, TECHNICAL_SEMANTIC_TIMEOUT, TECHNICAL_TABLE_TIMEOUT,
+    WEB_MAX_PDF_BYTES,
 )
 from backend.technical_extraction.catalogue import RETRIEVAL_QUERIES
 from backend.technical_extraction.validation import DocumentarySource
@@ -173,10 +174,28 @@ def _with_tables(
     original: tuple[_Document, ...], documents: Sequence[AuthorizedDocument], diagnostics: list[str],
 ) -> tuple[_Document, ...]:
     try:
-        enriched, notices = temporary_process.run_timed(
-            _reconstruct_tables, TECHNICAL_TABLE_TIMEOUT, original,
-            tuple(document.legal_review.pdf_path or document.legal_review.pdf for document in documents),
-        )
+        enriched = []
+        notices = []
+        with pdf_isolation.pdf_job(TECHNICAL_TABLE_TIMEOUT) as deadline:
+            for record, document in zip(original, documents, strict=True):
+                review = document.legal_review
+                if review.pdf_path is None:
+                    pdf = review.pdf
+                else:
+                    with review.pdf_path.open("rb") as file:
+                        pdf = file.read(WEB_MAX_PDF_BYTES + 1)
+                if pdf is None:
+                    raise WorkerError("Missing authorized PDF")
+                tables, failed_pages = pdf_isolation.reconstruct_tables(
+                    pdf, record.identifier, len(record.pages), deadline,
+                )
+                pages = tuple(
+                    _Page(page.number, page.text, tuple(tuple(tuple(row) for row in table) for table in found))
+                    for page, found in zip(record.pages, tables, strict=True)
+                )
+                enriched.append(_Document(record.identifier, pages))
+                notices.extend(f"Native table reconstruction failed: {identifier}, page {page}"
+                               for identifier, page in failed_pages)
     except TimeoutError:
         diagnostics.append(f"Native table reconstruction timed out after {TECHNICAL_TABLE_TIMEOUT} s; using original text")
         return original
@@ -184,12 +203,12 @@ def _with_tables(
         diagnostics.append(f"Native table reconstruction failed: {error}; using original text")
         return original
     diagnostics.extend(notices)
-    return enriched
+    return tuple(enriched)
 
 
 def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[Path | bytes | None, ...]):
     """Reconstruct tables without changing the original page text."""
-    diagnostics: list[str] = []
+    failed_pages: list[tuple[str, int]] = []
     enriched = []
     for doc, data in zip(original, pdfs, strict=True):
         pages = list(doc.pages)
@@ -207,7 +226,7 @@ def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[Path | byte
                             for table in pdf[index].find_tables().tables
                         )
                     except (RuntimeError, ValueError):
-                        diagnostics.append(f"Native table reconstruction failed: {doc.identifier}, page {page.number}")
+                        failed_pages.append((doc.identifier, page.number))
                     else:
                         pages[index] = _Page(page.number, page.text, tables)
         except (RuntimeError, ValueError) as error:
@@ -215,7 +234,7 @@ def _reconstruct_tables(original: tuple[_Document, ...], pdfs: tuple[Path | byte
                 raise
             raise RetrievalError(f"Could not open authorized PDF {doc.identifier}") from error
         enriched.append(_Document(doc.identifier, tuple(pages)))
-    return tuple(enriched), diagnostics
+    return tuple(enriched), failed_pages
 
 
 def _payload(documents: tuple[_Document, ...]) -> list[dict]:

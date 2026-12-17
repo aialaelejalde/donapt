@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
+from backend.integrations.pdf_isolation import OWNER_ENV, close_supervisor
 from backend.web.forms import APIError, validation_error
 from backend.web.routes import router
 from backend.web.sessions import COOKIE, BrowserSessions, IDLE_TIMEOUT
@@ -44,6 +45,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if fd := os.environ.get(OWNER_ENV):
+            os.set_inheritable(int(fd), False)
         manager = EvaluationLifecycle(temporary_root, clock=clock, running_timeout=IDLE_TIMEOUT)
         sessions = BrowserSessions(manager, clock)
         app.state.sessions = sessions
@@ -54,8 +57,11 @@ def create_app(
             sweeper.cancel()
             with suppress(asyncio.CancelledError):
                 await sweeper
-            await run_in_threadpool(manager.close)
-            del app.state.sessions
+            try:
+                await run_in_threadpool(manager.close)
+            finally:
+                await run_in_threadpool(close_supervisor)
+                del app.state.sessions
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
                   redirect_slashes=False)

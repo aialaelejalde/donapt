@@ -7,7 +7,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from backend.integrations.pdf_extraction import extract_pdf_pages
+from backend.integrations.pdf_isolation import extract_pages as extract_pdf_pages
 from backend.integrations.public_web import (
     PublicWeb,
     UnsafeAddress,

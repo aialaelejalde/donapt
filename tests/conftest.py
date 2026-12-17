@@ -1,8 +1,11 @@
 """Prevent network access during offline tests."""
 
+import json
 import os
 import socket
 from inspect import getsource
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -62,3 +65,19 @@ def isolate_python_network(tmp_path_factory):
         patch.delenv("OPENAI_API_KEY", raising=False)
         patch.delenv("EXA_API_KEY", raising=False)
         yield
+
+
+@pytest.fixture(autouse=True)
+def process_test_pdfs(monkeypatch, request):
+    """Process test PDFs directly without starting the PDF supervisor."""
+    if "trusted_pdf_fixtures" in request.fixturenames:
+        return
+    from backend.integrations import pdf_isolation, pdf_worker
+
+    def process(operation, pdf, metadata, deadline):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.pdf"
+            path.write_bytes(pdf)
+            return json.loads(json.dumps(pdf_worker.process(operation, path, metadata)))
+
+    monkeypatch.setattr(pdf_isolation, "request", process)

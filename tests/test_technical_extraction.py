@@ -693,18 +693,36 @@ def test_full_collection_counts_tables_but_preserves_original_text(monkeypatch, 
     }
 
 
-def _blocked_table_reconstruction(original, pdfs):
-    sleep(120)
+def test_table_reconstruction_reports_failed_page_without_discarding_other_tables(monkeypatch):
+    find_tables = pymupdf.Page.find_tables
+
+    def fail_on_second_page(page):
+        if page.number == 1:
+            raise RuntimeError("Cannot reconstruct this page")
+        return find_tables(page)
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", fail_on_second_page)
+    document = _authorized(["Cover.", "Original page."], table=True)
+
+    result = r.prepare_retrieval([document], "A", count_tokens=_count_pages)
+
+    cover, second = result.payload()[0]["pages"]
+    assert tuple(tuple(cell for cell in row if cell) for row in cover["tables"][0]) == (
+        ("Model", "Voltage"), ("A", "230 V"),
+    )
+    assert second == {"page": 2, "text": "Original page."}
+    assert result.diagnostics == ("Native table reconstruction failed: doc_1, page 2",)
 
 
-def test_table_timeout_falls_back_to_original_text_and_reaps_worker(monkeypatch):
-    children = set(multiprocessing.active_children())
-    monkeypatch.setattr(r, "_reconstruct_tables", _blocked_table_reconstruction)
+def test_table_reconstruction_falls_back_to_original_text_on_timeout(monkeypatch):
+    def timed_out(*_args):
+        raise TimeoutError
+
+    monkeypatch.setattr(r.pdf_isolation, "reconstruct_tables", timed_out)
     monkeypatch.setattr(r, "TECHNICAL_TABLE_TIMEOUT", 2)
     result = r.prepare_retrieval([_authorized(["Cover.", "Original page."])], "A", count_tokens=_count_pages)
     assert result.payload()[0]["pages"] == [{"page": 1, "text": "Cover."}, {"page": 2, "text": "Original page."}]
     assert result.diagnostics == ("Native table reconstruction timed out after 2 s; using original text",)
-    assert set(multiprocessing.active_children()) == children
 
 
 def test_bm25_matches_complete_pages_in_each_document():

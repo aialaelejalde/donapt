@@ -6,9 +6,11 @@ import os
 import pickle
 import socket
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import Mock
 
@@ -18,11 +20,12 @@ import requests
 from urllib3.exceptions import ReadTimeoutError
 
 from backend.document_search.download import download_pdf
-from backend.integrations import exa, ocr, openai, pdf_extraction, public_web
+from backend.integrations import exa, ocr, openai, pdf_extraction, pdf_isolation, pdf_worker, public_web
 from backend.integrations import temporary_process
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
+from backend.integrations.temporary_process import WorkerError
 
 
 @pytest.fixture
@@ -1020,3 +1023,191 @@ def test_ocr_returns_error_code_without_retry_when_process_fails(monkeypatch, fa
 
     assert ocr.recognize_text(b"PNG bytes", timeout=12) == (None, error)
     assert run.call_count == int(failure is not None)
+
+
+@pytest.fixture
+def trusted_pdf_fixtures():
+    """Keep the real transport enabled in tests of the isolation boundary."""
+
+
+@pytest.fixture
+def channel(monkeypatch, tmp_path):
+    client, server = socket.socketpair()
+    with client, server:
+        server.settimeout(0.5)
+        monkeypatch.setenv(pdf_isolation.SOCKET_ENV, str(tmp_path / "pdf.sock"))
+        monkeypatch.setattr(pdf_isolation, "_unavailable", False)
+        monkeypatch.setattr(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), raising=False)
+
+        class ConnectedSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_error):
+                client.close()
+
+            def __getattr__(self, name):
+                return getattr(client, name)
+
+            def connect(self, _path):
+                pass
+
+        monkeypatch.setattr(socket, "socket", lambda *_args: ConnectedSocket())
+        yield server
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_request_fails_closed_without_a_supervisor(monkeypatch):
+    monkeypatch.delenv(pdf_isolation.SOCKET_ENV, raising=False)
+
+    with pytest.raises(WorkerError, match="isolation unavailable"):
+        pdf_isolation.extract_pages(b"%PDF")
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_reply_rejects_an_oversized_frame_before_reading_the_body():
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        sender.sendall((pdf_isolation.JSON_LIMIT + 1).to_bytes(4, "big"))
+        with pytest.raises(ValueError, match="Invalid PDF message size"):
+            pdf_isolation.read_frame(receiver, pdf_isolation.JSON_LIMIT, lambda: None)
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_supervisor_cleans_workspace_before_returning_result(channel, monkeypatch, tmp_path):
+    page = {"page": 1, "text": "Test", "origin": "native", "error": None}
+
+    def execute(_channel, folder, operation, _deadline):
+        assert operation == "pages"
+        assert (folder / "input.pdf").read_bytes() == b"%PDF"
+        assert json.loads((folder / "input.json").read_bytes()) is None
+        return pdf_isolation.encode_json(["ok", [page]], pdf_isolation.JSON_LIMIT)
+
+    monkeypatch.setattr(pdf_worker, "_execute", execute)
+    worker = Thread(target=pdf_worker._handle, args=(channel, tmp_path), daemon=True)
+    worker.start()
+
+    assert pdf_isolation.extract_pages(b"%PDF") == [page]
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_job_wait_can_be_cancelled():
+    checks = iter((False, True))
+    with pdf_isolation.pdf_job(2), cancellation_scope(lambda: next(checks)):
+        with pytest.raises(OperationCancelled):
+            with pdf_isolation.pdf_job(2):
+                pytest.fail("A cancelled request must not enter the slot")
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_cancel_waits_for_supervisor_to_confirm_cleanup(channel, monkeypatch, tmp_path):
+    cancel = Event()
+    cleaned = Event()
+
+    def execute(connection, _folder, _operation, _deadline):
+        cancel.set()
+        assert connection.recv(1) == b""
+        cleaned.set()
+        raise EOFError
+
+    monkeypatch.setattr(pdf_worker, "_execute", execute)
+    worker = Thread(target=pdf_worker._handle, args=(channel, tmp_path), daemon=True)
+    worker.start()
+
+    with cancellation_scope(cancel.is_set), pytest.raises(OperationCancelled):
+        pdf_isolation.extract_pages(b"%PDF")
+
+    assert cleaned.is_set()
+    assert not list(tmp_path.iterdir())
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert not pdf_isolation._unavailable
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_channel_failure_disables_subsequent_requests(channel):
+    channel.close()
+
+    with pytest.raises(WorkerError, match="stop was not confirmed"):
+        pdf_isolation.request("pages", b"%PDF", None, monotonic() + 1)
+    with pytest.raises(WorkerError, match="isolation unavailable"):
+        pdf_isolation.extract_pages(b"%PDF")
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_table_reply_rejects_unexpected_cell_types(monkeypatch):
+    monkeypatch.setattr(pdf_isolation, "request", lambda *_args: [[[[[{"text": "not a cell"}]]]], []])
+
+    with pytest.raises(WorkerError, match="Invalid PDF table result"):
+        pdf_isolation.reconstruct_tables(b"%PDF", "doc_1", 1, monotonic() + 1)
+
+
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_table_reply_returns_failed_pages_as_document_page_pairs(monkeypatch):
+    request = Mock(return_value=[[[], []], [["doc_2", 2]]])
+    monkeypatch.setattr(pdf_isolation, "request", request)
+    deadline = monotonic() + 1
+
+    assert pdf_isolation.reconstruct_tables(b"%PDF", "doc_2", 2, deadline) == ([[], []], [("doc_2", 2)])
+    request.assert_called_once_with("tables", b"%PDF", ["doc_2", 2], deadline)
+
+
+@pytest.mark.parametrize("failure", [["doc_1", 2], ["doc_1", 0], ["doc_1", True], ["doc_2", 1], 1])
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_table_reply_rejects_invalid_document_page_pairs(monkeypatch, failure):
+    monkeypatch.setattr(pdf_isolation, "request", Mock(return_value=[[[]], [failure]]))
+
+    with pytest.raises(WorkerError, match="Invalid PDF table result"):
+        pdf_isolation.reconstruct_tables(b"%PDF", "doc_1", 1, monotonic() + 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux child subreaper")
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_supervisor_reaps_a_descendant_that_left_the_worker_group():
+    program = """
+import ctypes
+import os
+import subprocess
+import sys
+from pathlib import Path
+from backend.integrations.pdf_worker import _stop_tree
+
+assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+child_code = 'import os, time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)'
+worker_code = (
+    'import subprocess, sys, time; subprocess.Popen([sys.executable, "-c", sys.argv[1]]); time.sleep(20)'
+)
+worker = subprocess.Popen(
+    [sys.executable, "-c", worker_code, child_code], stdout=subprocess.PIPE, start_new_session=True,
+)
+child_pid = int(worker.stdout.readline())
+_stop_tree(worker)
+assert not Path(f"/proc/{child_pid}").exists()
+"""
+    subprocess.run([sys.executable, "-c", program], check=True, timeout=8)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker resource limits")
+@pytest.mark.parametrize(("operation", "memory"), [("pages", 512), ("tables", 4096)])
+@pytest.mark.usefixtures("trusted_pdf_fixtures")
+def test_pdf_worker_applies_the_approved_hard_limits(operation, memory):
+    program = """
+import os
+import resource
+import sys
+from backend.integrations.pdf_worker import _limit_worker
+
+if os.getuid() == 0:
+    os.setgroups([])
+    os.setgid(12002)
+    os.setuid(12002)
+_limit_worker(sys.argv[1])
+expected = {'AS': int(sys.argv[2]) * 1024**2, 'CPU': 150, 'NPROC': 64,
+            'NOFILE': 64, 'CORE': 0, 'FSIZE': 64 * 1024**2}
+for key, value in expected.items():
+    assert resource.getrlimit(getattr(resource, 'RLIMIT_' + key)) == (value, value)
+"""
+    subprocess.run([sys.executable, "-c", program, operation, str(memory)], check=True, timeout=5)

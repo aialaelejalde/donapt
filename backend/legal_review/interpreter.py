@@ -11,7 +11,7 @@ from pathlib import Path
 from backend.integrations.openai import (
     OpenAIRequestError, completed_output, create_response, read_output_json, strict_object,
 )
-from backend.integrations.pdf_extraction import extract_pdf_pages
+from backend.integrations.pdf_isolation import extract_pages as extract_pdf_pages
 from backend.integrations.processing_interruption import check_cancelled
 from backend.legal_review.collector import collect_legal_information
 from backend.legal_review.decision import decide_pdf_review, decide_web_review
