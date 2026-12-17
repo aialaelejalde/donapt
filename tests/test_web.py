@@ -633,3 +633,101 @@ def test_heartbeat_renews_form_session_before_idle_timeout(web):
     _, reopened = _open(client)
     assert state.sessions.find(cookie).id == reopened
     assert client.cookies.get(COOKIES) == cookie
+
+
+def _separate_sessions(client, count):
+    headers = []
+    for _ in range(count):
+        client.cookies.clear()
+        session, _ = _open(client)
+        headers.append(session | {"Cookie": f"{COOKIES}={client.cookies.get(COOKIES)}"})
+    return headers
+
+
+def test_processing_capacity_rejects_third_concurrent_start_without_charging_and_waits_for_cancellation(
+    web, submission, usage_store,
+):
+    client, state = web
+    state.mode = "blocking"
+    sessions = _separate_sessions(client, 3)
+    barrier = Barrier(3)
+
+    def start(index):
+        barrier.wait(5)
+        headers = sessions[index] | {"Idempotency-Key": "capacity"}
+        response = client.post(f"{API}/evaluations", headers=headers, json=submission)
+        return headers, response
+
+    with ThreadPoolExecutor(3) as pool:
+        attempts = list(pool.map(start, range(3)))
+    assert sorted(response.status_code for _, response in attempts) == [202, 202, 503]
+    blocked_headers, blocked = next((headers, response) for headers, response in attempts
+                                    if response.status_code == 503)
+    assert blocked.json()["error"]["code"] == "processing_capacity"
+    assert len(state.workflows) == 2
+    assert sum(doc["count"] for key, doc in usage_store.records.items() if key.startswith("usage_days/")) == 2
+    assert sum(doc["reserved"] for key, doc in usage_store.records.items() if key.startswith("usage_months/")) == 4_000_000
+    assert client.get(f"{API}/availability", headers=blocked_headers).status_code == 204
+
+    active_headers, active = next((headers, response) for headers, response in attempts
+                                  if response.status_code == 202)
+    replay = client.post(f"{API}/evaluations", headers=active_headers, json=submission)
+    assert replay.headers["location"] == active.headers["location"]
+    path = active.headers["location"]
+    attempt = active.json()["attempt_id"]
+    cancelled = client.post(path + "/cancel", headers=active_headers, json={"attempt_id": attempt})
+    assert cancelled.json()["cancellation_pending"]
+    assert client.post(f"{API}/evaluations", headers=blocked_headers, json=submission).status_code == 503
+
+    state.release.set()
+    _wait(client, path, active_headers, lambda data: not data["cancellation_pending"])
+    accepted = client.post(f"{API}/evaluations", headers=blocked_headers, json=submission)
+    assert accepted.status_code == 202
+    assert sum(doc["count"] for key, doc in usage_store.records.items() if key.startswith("usage_days/")) == 3
+
+
+@pytest.mark.parametrize(("mode", "terminal", "action"), [
+    ("failed", "failed", "retry"),
+    ("paused", "paused", "resubmit"),
+    ("clarification", "awaiting_clarification", "answer"),
+    ("clarification", "awaiting_clarification", "edit"),
+])
+def test_processing_capacity_is_rechecked_when_continuing_without_losing_review_state(
+    web, submission, usage_store, mode, terminal, action,
+):
+    client, state = web
+    original, first, second = _separate_sessions(client, 3)
+    state.mode = mode
+    path, attempt = _start(client, original, submission)
+    before = _wait(client, path, original, lambda data: data["state"] == terminal)
+    state.mode = "blocking"
+    active = [_start(client, headers, submission) for headers in (first, second)]
+
+    route = path + "/" + ("resubmit" if action in ("edit", "resubmit") else "retry")
+    post = {"attempt_id": attempt}
+    if action in ("resubmit", "edit"):
+        post.update(submission)
+        if action == "edit":
+            post["form"] = submission["form"] | {"model": "X200"}
+    elif action == "answer":
+        route = f"{path}/clarifications/{before['clarification']['id']}/answer"
+        post.update(choice="unknown")
+    original |= {"Idempotency-Key": "continue"}
+    blocked = client.post(route, headers=original, json=post)
+    assert blocked.status_code == 503 and blocked.json()["error"]["code"] == "processing_capacity"
+    assert client.get(path, headers=original).json() == before
+    if action in ("answer", "edit"):
+        assert state.workflows[0].answers == []
+    assert sum(doc["count"] for key, doc in usage_store.records.items() if key.startswith("usage_days/")) == 3
+
+    state.mode = "completed"
+    state.release.set()
+    _wait(client, active[0][0], first, lambda data: data["state"] == "completed")
+    resumed = client.post(route, headers=original, json=post)
+    assert resumed.status_code in (200, 202)
+    target = resumed.headers["location"]
+    assert (target != path) == (action == "edit")
+    _wait(client, target, original, lambda data: data["state"] == "completed")
+    assert sum(doc["count"] for key, doc in usage_store.records.items() if key.startswith("usage_days/")) == (
+        4 if action == "edit" else 3
+    )

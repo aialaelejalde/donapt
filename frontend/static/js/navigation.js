@@ -162,6 +162,11 @@ async function action(button, operation, label) {
 function failure(error) {
     if (error.name === "AbortError") return;
     if (error.status === 404 && state.interaction) return expired();
+    if (error.code === "processing_capacity") {
+        if (state.screen === "review") reviewMessage("assessment_unavailable");
+        else show("review", "assessment_unavailable");
+        return;
+    }
     if (state.screen === "review" && usageMessages[error.code]) {
         reviewMessage(error.code);
         return;

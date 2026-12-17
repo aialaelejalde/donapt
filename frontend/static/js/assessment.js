@@ -22,6 +22,8 @@ const categoryOrder = ["Power supply", "Environmental conditions", "Infrastructu
     "Staff training", "Equipment condition and service life"];
 
 export function createAssessment(state, view) {
+    let pendingClarification;
+    let clarificationError;
     let pollTimer;
     let heartbeatTimer;
     let opening;
@@ -144,6 +146,16 @@ export function createAssessment(state, view) {
     async function submit() {
         const values = payload(state.draft);
         const formKey = JSON.stringify([values.form, values.location_ref]);
+        if (pendingClarification && formKey === state.submittedForm) {
+            try {
+                await sendClarification(pendingClarification);
+            } catch (error) {
+                if (error.status !== 422) throw error;
+                clarificationError = error;
+                await showState(state.snapshot);
+            }
+            return;
+        }
         if (state.submission) {
             await sendSubmission(state.submission);
             state.connectionLost = false;
@@ -153,7 +165,7 @@ export function createAssessment(state, view) {
         if (snapshot && state.connectionLost) snapshot = state.snapshot = await request(path(snapshot));
         state.connectionLost = false;
         if (snapshot && state.submittedForm !== formKey) {
-            if (snapshot.state === "running" || snapshot.state === "awaiting_clarification") {
+            if (snapshot.state === "running") {
                 snapshot = await request(path(snapshot) + "/cancel", {body: {attempt_id: snapshot.attempt_id}});
                 state.snapshot = snapshot;
             }
@@ -180,8 +192,13 @@ export function createAssessment(state, view) {
             state.snapshot = await request(action.path, {body: action.body, key: action.key});
             state.submittedForm = action.formKey;
             state.submission = null;
+            pendingClarification = null;
         } catch (error) {
-            if (error.status && error.status < 500) state.submission = null;
+            if ((error.status && error.status < 500) || (error.code === "processing_capacity" && !action.uncertain)) {
+                state.submission = null;
+            } else if (error.code !== "processing_capacity") {
+                action.uncertain = true;
+            }
             throw error;
         }
     }
@@ -206,6 +223,12 @@ export function createAssessment(state, view) {
         await showState(await request(path(snapshot) + "/cancel", {body: {attempt_id: snapshot.attempt_id}}));
     }
 
+    async function sendClarification(answer) {
+        const result = await request(answer.path, {body: answer.body});
+        pendingClarification = null;
+        await showState(result);
+    }
+
     function clarification(screen) {
         const snapshot = state.snapshot;
         const group = screen.querySelector("#model-options");
@@ -213,6 +236,20 @@ export function createAssessment(state, view) {
         const form = screen.querySelector("form");
         const choices = snapshot.clarification.options.map(({model}, index) => [String(index), model]);
         group.append(radioChoices("choice", [...choices, ["other", "Other model or version"], ["unknown", "I don't know"]]));
+        if (clarificationError && pendingClarification) {
+            const previous = pendingClarification.body;
+            const value = previous.choice === "detected" ? choices.find(([_, model]) => model === previous.model)?.[0]
+                : previous.choice;
+            const radio = [...group.querySelectorAll("input")].find(input => input.value === value);
+            if (radio) radio.checked = true;
+            if (value === "other") {
+                other.hidden = false;
+                form.elements.full_model.value = previous.model;
+            }
+            showFieldError(value === "other" ? other : group, fieldMessage(clarificationError.fields?.model));
+            clarificationError = null;
+            pendingClarification = null;
+        }
         form.addEventListener("change", () => {
             const value = new FormData(form).get("choice");
             other.hidden = value !== "other";
@@ -238,10 +275,11 @@ export function createAssessment(state, view) {
                 body.model = choices[Number(value)][1];
             }
             view.action(form.querySelector("button"), async () => {
+                const answer = {path: path(snapshot) + "/clarifications/" + snapshot.clarification.id + "/answer", body};
                 try {
-                    const result = await request(path(snapshot) + "/clarifications/" + snapshot.clarification.id + "/answer", {body});
-                    await showState(result);
+                    await sendClarification(answer);
                 } catch (error) {
+                    if (error.code === "processing_capacity") pendingClarification = answer;
                     if (error.status !== 422) throw error;
                     const target = value === "other" ? other : group;
                     showFieldError(target, fieldMessage(error.fields?.model));
@@ -284,6 +322,8 @@ export function createAssessment(state, view) {
     function shutdown() {
         stopPolling();
         clearInterval(heartbeatTimer);
+        pendingClarification = null;
+        clarificationError = null;
     }
 
     return {request, prepareBrowser, open, submit, retry, cancel, clarification, download,

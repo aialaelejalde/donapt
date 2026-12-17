@@ -27,7 +27,7 @@ from backend.settings import RESERVATION_RENEWAL
 from backend.web.forms import APIError, validation_error
 from backend.web.routes import router
 from backend.web.sessions import COOKIE, COOKIE_DURATION, BrowserSessions, IDLE_TIMEOUT
-from backend.workflow.lifecycle import EvaluationLifecycle, EvaluationNotFound
+from backend.workflow.lifecycle import ConcurrentAssessmentLimit, EvaluationLifecycle, EvaluationNotFound
 
 _LOGGER = logging.getLogger(__name__)
 _FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
@@ -109,6 +109,8 @@ def create_app(
             response = _error(request, APIError(404, "not_found"))
         except AssessmentLimit:
             response = _error(request, APIError(429, "assessment_limit"))
+        except ConcurrentAssessmentLimit:
+            response = _error(request, APIError(503, "processing_capacity"))
         except StoreUnavailable:
             response = _error(request, APIError(503, "assessment_unavailable"))
         except Exception as error:

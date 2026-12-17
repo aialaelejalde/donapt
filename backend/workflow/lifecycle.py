@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import rmtree
 from tempfile import gettempdir
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Thread, current_thread
 from time import monotonic
 from typing import BinaryIO, Literal
 from uuid import uuid4
@@ -23,6 +23,7 @@ from backend.integrations.firestore import StoreUnavailable
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope, check_cancelled
 from backend.integrations.usage import AssessmentLimit, new_reservation, usage_scope
 from backend.reporting.report import AssessmentReport
+from backend.settings import MAX_CONCURRENT_ASSESSMENTS
 from backend.workflow.inputs import FormValue, InitialAssessmentInput
 from backend.workflow.run import AssessmentWorkflow, ProcessingStage
 
@@ -61,6 +62,10 @@ class EvaluationNotFound(KeyError):
 
 class ClarificationConflict(RuntimeError):
     """The requested clarification is not pending."""
+
+
+class ConcurrentAssessmentLimit(RuntimeError):
+    """The maximum number of simultaneous assessments has been reached."""
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,7 @@ class EvaluationLifecycle:
         self._running_timeout = running_timeout
         self.usage = usage
         self._lock = Condition()
+        self._workers: set[Thread] = set()
         self._sessions: dict[str, _Evaluation] = {}
         self._start_requests: dict[str, dict[str, tuple[bytes, str | None, str | None, int | None, str]]] = {}
         self._pending_admissions: dict[tuple[str, str], tuple[bytes, str]] = {}
@@ -219,6 +225,9 @@ class EvaluationLifecycle:
         if entry.state == "abandoned":
             raise EvaluationNotFound("Evaluation not found.")
         changed = fingerprint is not None and fingerprint != entry.form_fingerprint
+        if (changed and entry.state == "awaiting_clarification" and entry.worker is None
+                and initial is not None and fingerprint is not None and start_key is not None):
+            return self._start_new(entry.session_id, initial, fingerprint, entry, visitor, start_key)
         if entry.worker is not None or entry.state in ("running", "awaiting_clarification"):
             if changed:
                 raise StartConflict("The session already has an active evaluation.")
@@ -226,6 +235,7 @@ class EvaluationLifecycle:
         if initial is not None and fingerprint is not None and (changed or entry.state == "cancelled"):
             return self._start_new(entry.session_id, initial, fingerprint, entry, visitor, start_key)
         if entry.state == "paused":
+            self._check_processing_capacity()
             entry.state = "running"
             entry.usage_error = None
             entry.last_activity = self._clock()
@@ -241,6 +251,7 @@ class EvaluationLifecycle:
         visitor: str | None, start_key: str | None,
     ) -> EvaluationSnapshot:
         """Start a new assessment and discard the previous one, if it exists."""
+        self._check_processing_capacity()
         identifier = uuid4().hex
         workspace = self._root / f"assessment-{identifier}"
         workspace.mkdir(mode=0o700)
@@ -277,6 +288,7 @@ class EvaluationLifecycle:
 
     def _resume(self, entry: _Evaluation) -> EvaluationSnapshot:
         """Launch one new attempt from the saved failure point."""
+        self._check_processing_capacity()
         entry.state = "running"
         entry.outcome = None
         entry.last_activity = self._clock()
@@ -328,6 +340,7 @@ class EvaluationLifecycle:
             if (entry.state != "awaiting_clarification" or entry.clarification_id != clarification_id
                     or entry.worker is not None or entry.workflow is None):
                 raise ClarificationConflict("This clarification is no longer pending.")
+            self._check_processing_capacity()
             entry.workflow.apply_clarification(choice, model)
             entry.clarification_id = None
             entry.model_options = ()
@@ -385,7 +398,7 @@ class EvaluationLifecycle:
             if self._closed.is_set():
                 return
             self._closed.set()
-            workers = tuple(entry.worker for entry in self._sessions.values() if entry.worker is not None)
+            workers = tuple(self._workers)
             for entry in tuple(self._sessions.values()):
                 self._stop(entry, "abandoned")
             self._start_requests.clear()
@@ -446,6 +459,10 @@ class EvaluationLifecycle:
         self._stop(entry, "abandoned")
         return True
 
+    def _check_processing_capacity(self) -> None:
+        if len(self._workers) >= MAX_CONCURRENT_ASSESSMENTS:
+            raise ConcurrentAssessmentLimit()
+
     def _launch(self, entry: _Evaluation, *, retry: bool = False, lease: str | None = None) -> None:
         """Start the worker thread responsible for processing the evaluation."""
         workflow = entry.workflow
@@ -455,9 +472,11 @@ class EvaluationLifecycle:
             entry.attempt_id = uuid4().hex
         worker = Thread(target=self._run, args=(entry, workflow, lease), name=f"donapt-{entry.id}", daemon=True)
         entry.worker = worker
+        self._workers.add(worker)
         try:
             worker.start()
         except RuntimeError as error:
+            self._workers.remove(worker)
             entry.worker = None
             entry.state = "failed"
             entry.outcome = "Something went wrong"
@@ -496,9 +515,13 @@ class EvaluationLifecycle:
             _LOGGER.warning("Evaluation worker failed in %s: %s", entry.stage, type(error).__name__)
             failed = True
         finally:
-            if lease is not None:
-                self.usage.close(lease, entry.unsettled_replies.values())
+            try:
+                if lease is not None:
+                    self.usage.close(lease, entry.unsettled_replies.values())
+            except Exception as error:
+                _LOGGER.warning("Could not close evaluation reservation: %s", type(error).__name__)
             with self._update():
+                self._workers.discard(current_thread())
                 entry.worker = None
                 if entry.stop.is_set():
                     if entry.state == "cancelled":
