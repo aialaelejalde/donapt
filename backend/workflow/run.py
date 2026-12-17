@@ -36,6 +36,7 @@ from backend.legal_review.interpreter import (
     WebReview,
     interpret_pdf_review,
     interpret_web_review,
+    retain_web_generations,
 )
 from backend.reporting.generator import generate_report
 from backend.reporting.report import AssessmentReport
@@ -46,6 +47,7 @@ from backend.workflow.inputs import InitialAssessmentInput
 _web_review_cache: ContextVar[dict[tuple[str, str], WebReview] | None] = ContextVar(
     "web_review_cache", default=None
 )
+_web_generation_cache = ContextVar("web_generation_cache", default=None)
 _candidate_checkpoint: ContextVar[tuple[CandidateRecord, Path] | None] = ContextVar(
     "candidate_checkpoint", default=None,
 )
@@ -90,11 +92,13 @@ class AssessmentWorkflow:
         self._environment_ready = False
         self._prepared_extraction = {}
         self._extraction_documents: tuple[AuthorizedDocument, ...] = ()
+        self._pending_candidate: CandidateRecord | None = None
         self._variants: dict[str, tuple[AuthorizedDocument, DocumentVariant]] = {}
         self._accepted_models = {model_comparison_key(model)}
         self._web_cache = {}
         self._search_results: dict[tuple[str, str], list[str]] = {}
         self._legal_cache: dict[tuple[str, str], WebReview] = {}
+        self._legal_generations: dict = {}
         self._collection = DocumentCollection(
             manufacturer, model, build_document_queries, search_documents,
         )
@@ -164,12 +168,17 @@ class AssessmentWorkflow:
         self._enter_stage("collection")
         with (
             cache_web_requests(self._web_cache, cache_binary=self._workspace is None),
-            _cache_web_reviews(self._legal_cache),
+            _cache_web_reviews(self._legal_cache, self._legal_generations),
             retain_search_results(self._search_results),
         ):
-            while not self._collection.target_reached and (record := self._collection.next_candidate()):
+            while not self._collection.target_reached:
+                record = self._pending_candidate or self._collection.next_candidate()
+                if record is None:
+                    break
+                self._pending_candidate = record
                 check_cancelled()
                 document = self._process_candidate(record)
+                self._pending_candidate = None
                 check_cancelled()
                 if document is None:
                     continue
@@ -458,12 +467,14 @@ def _clear_candidate_pdf(record: CandidateRecord) -> None:
 
 
 @contextmanager
-def _cache_web_reviews(cache: dict[tuple[str, str], WebReview]):
+def _cache_web_reviews(cache: dict[tuple[str, str], WebReview], pending=None):
     """Keep web reviews only for the current equipment assessment."""
     token = _web_review_cache.set(cache)
+    pending_token = _web_generation_cache.set(pending)
     try:
         yield
     finally:
+        _web_generation_cache.reset(pending_token)
         _web_review_cache.reset(token)
 
 
@@ -475,5 +486,11 @@ def _get_web_review(primary_url: str | None, document_url: str) -> WebReview:
 
     key = (page_url(primary_url), document_url)
     if key not in cache:
-        cache[key] = interpret_web_review(primary_url, document_url)
+        pending = _web_generation_cache.get()
+        if pending is None:
+            cache[key] = interpret_web_review(primary_url, document_url)
+        else:
+            with retain_web_generations(pending.setdefault(key, {})):
+                cache[key] = interpret_web_review(primary_url, document_url)
+            pending.pop(key, None)
     return cache[key]

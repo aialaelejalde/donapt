@@ -333,9 +333,10 @@ button .spinner { width: 16px; height: 16px; }
 
 .report-heading { margin-bottom: var(--space-6); }
 .report-heading > .heading-row { align-items: flex-start; }
-.report-download-error {
+.report-download-error, .review-notice {
     width: fit-content; max-width: min(100%, 480px); margin-inline-start: auto; overflow-wrap: anywhere;
 }
+.step-actions > [data-action="start"] { margin-inline-start: auto; }
 .report-download-error > span { flex: 0 0 16px; }
 .report-heading p:not(.field-error) { color: var(--text-secondary); font-size: .875rem; margin-top: var(--space-2); }
 .technical-grid { display: grid; gap: var(--space-2); }

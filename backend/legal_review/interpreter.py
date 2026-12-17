@@ -3,13 +3,14 @@ restrictions and conditions for the intended uses."""
 
 import json
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from itertools import count
 from pathlib import Path
 
 from backend.integrations.openai import (
-    OpenAIRequestError, completed_output, create_response, read_output_json, strict_object,
+    OpenAIRequestError, completed_output, create_response, metered_response, read_output_json, strict_object,
 )
 from backend.integrations.pdf_isolation import extract_pages as extract_pdf_pages
 from backend.integrations.processing_interruption import check_cancelled
@@ -23,6 +24,17 @@ from backend.settings import (
     LEGAL_MODEL,
     LEGAL_REASONING_EFFORT,
 )
+
+_web_generations = ContextVar("legal_web_generations", default=None)
+
+
+@contextmanager
+def retain_web_generations(generations):
+    token = _web_generations.set(generations)
+    try:
+        yield
+    finally:
+        _web_generations.reset(token)
 
 
 _WEB_PROMPT = Path(__file__).with_name("prompts") / "legal_review_web.txt"
@@ -102,7 +114,7 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                 final_turn = turn >= LEGAL_MAX_WEB_GENERATIONS
                 tools = [_READ_PAGES] if available_ids and not final_turn else []
                 error_code = "generation_failed"
-                response = create_response({
+                payload = {
                     "model": LEGAL_MODEL,
                     "reasoning": {"effort": LEGAL_REASONING_EFFORT},
                     "instructions": instructions + _FINAL_WEB_INPUT_NOTE if final_turn else instructions,
@@ -112,7 +124,15 @@ def interpret_web_review(primary_url: str | None, document_url: str) -> WebRevie
                     "text": {"format": _WEB_FORMAT},
                     "tools": tools,
                     "parallel_tool_calls": False,
-                })
+                }
+                generations = _web_generations.get()
+                saved = generations.get(turn) if generations is not None else None
+                if saved is not None and saved[0] == payload:
+                    response = saved[1]
+                else:
+                    response = metered_response(payload, create_response)
+                    if generations is not None:
+                        generations[turn] = (payload, response)
                 error_code = "response_invalid"
                 output = completed_output(response)
                 calls = [item for item in output if item["type"] == "function_call"]
@@ -211,7 +231,7 @@ def interpret_pdf_review(
                          error_code="prompt_unavailable")
     error_code = "generation_failed"
     try:
-        response = create_response({
+        payload = {
             "model": LEGAL_MODEL,
             "reasoning": {"effort": LEGAL_REASONING_EFFORT},
             "instructions": instructions,
@@ -226,7 +246,8 @@ def interpret_pdf_review(
             }, ensure_ascii=False, separators=(",", ":")),
             "max_output_tokens": LEGAL_MAX_OUTPUT_TOKENS,
             "text": {"format": _PDF_FORMAT},
-        })
+        }
+        response = metered_response(payload, create_response)
         error_code = "response_invalid"
         output = completed_output(response)
         if any(item["type"] == "function_call" for item in output):

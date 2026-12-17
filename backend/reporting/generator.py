@@ -96,7 +96,7 @@ def generate_report(data: ReportingData, assessment_date: date) -> AssessmentRep
     for _ in range(2):
         check_cancelled()
         try:
-            response = openai.create_response(payload)
+            response = openai.metered_response(payload, openai.create_response)
         except openai.OpenAIRequestError as error:
             if error.code != "provider_timeout" and error.status not in _TRANSIENT_HTTP_STATUSES:
                 raise ReportGenerationError(failure_message) from error

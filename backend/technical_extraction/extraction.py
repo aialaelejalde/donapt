@@ -12,7 +12,7 @@ from pathlib import Path
 from time import monotonic
 
 from backend.document_search.collection import AuthorizedDocument
-from backend.integrations.openai import completed_output, count_input_tokens, create_response, read_output_json
+from backend.integrations.openai import completed_output, count_input_tokens, create_response, metered_response, read_output_json
 from backend.integrations.temporary_process import run_timed
 from backend.settings import (
     TECHNICAL_EXTRACTION_MODEL, TECHNICAL_EXTRACTION_REASONING_EFFORT, TECHNICAL_EXTRACTION_TIMEOUT,
@@ -117,7 +117,11 @@ def _generate_output(payload: dict, input_tokens: int) -> list[dict]:
     started = monotonic()
     response = None
     try:
-        response = run_timed(create_response, TECHNICAL_EXTRACTION_TIMEOUT, payload, TECHNICAL_EXTRACTION_TIMEOUT)
+        response = metered_response(
+            payload, create_response, input_tokens, timed=lambda send, request: run_timed(
+                send, TECHNICAL_EXTRACTION_TIMEOUT, request, TECHNICAL_EXTRACTION_TIMEOUT,
+            ),
+        )
     finally:
         _LOGGER.info("Technical generation took %.3f s; counted input tokens=%d",
                      monotonic() - started, input_tokens)

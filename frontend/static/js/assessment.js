@@ -7,7 +7,7 @@ import {element, fieldMessage, icon, payload, radioChoices, showFieldError, vali
 
 const endpoint = "/api/v1";
 const pause = delay => new Promise(resolve => setTimeout(resolve, delay));
-const terminal = ["cancelled", "failed", "unable_to_assess"];
+const terminal = ["cancelled", "failed", "unable_to_assess", "paused"];
 const reportStatus = {
     "Incompatible": ["critical", "circle-x"],
     "Potential risk": ["warning", "triangle-alert"],
@@ -55,9 +55,8 @@ export function createAssessment(state, view) {
             opening = navigator.locks.request("donapt-browser-cookie", async () => {
                 const response = await fetch("/", {headers: {"X-Donapt-Bootstrap": "1"}, cache: "no-store"});
                 if (response.status !== 204) throw new Error("Browser bootstrap failed");
-            }).catch(error => {
+            }).finally(() => {
                 opening = null;
-                throw error;
             });
         }
         return opening;
@@ -133,7 +132,7 @@ export function createAssessment(state, view) {
         } else {
             view.closeDialog();
             if (snapshot.state === "awaiting_clarification") view.show("clarification");
-            else if (snapshot.state === "cancelled") view.show("review");
+            else if (snapshot.state === "cancelled" || snapshot.state === "paused") view.show("review", snapshot.usage_error);
             else if (snapshot.state === "completed") {
                 const report = await request(snapshot.report_url.slice(endpoint.length));
                 state.report = report;

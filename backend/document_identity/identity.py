@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Literal
 
 from backend.integrations.openai import (
-    completed_output, count_input_tokens, create_response, read_output_json, strict_object,
+    completed_output, count_input_tokens, create_response, metered_response, read_output_json, strict_object,
 )
 from backend.integrations.processing_interruption import check_cancelled
 from backend.settings import (
@@ -102,7 +102,7 @@ def identify_document(manufacturer: str, model: str, pages: list[dict]) -> Docum
     started = monotonic()
     response = None
     try:
-        response = create_response(verified)
+        response = metered_response(verified, create_response, verified_tokens)
     finally:
         _LOGGER.info("Document identity generation took %.3f s; counted input tokens=%s",
                      monotonic() - started, verified_tokens)

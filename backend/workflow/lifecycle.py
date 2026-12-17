@@ -19,17 +19,20 @@ from uuid import uuid4
 
 from backend.compatibility.schema import Outcome
 from backend.environmental_data.location import Location
+from backend.integrations.firestore import StoreUnavailable
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope, check_cancelled
+from backend.integrations.usage import AssessmentLimit, new_reservation, usage_scope
 from backend.reporting.report import AssessmentReport
 from backend.workflow.inputs import FormValue, InitialAssessmentInput
 from backend.workflow.run import AssessmentWorkflow, ProcessingStage
 
 
 EvaluationState = Literal[
-    "running", "awaiting_clarification", "completed", "unable_to_assess", "failed", "cancelled", "abandoned",
+    "running", "awaiting_clarification", "completed", "unable_to_assess", "failed", "cancelled", "abandoned", "paused",
 ]
 ClarificationChoice = Literal["detected", "other", "unknown"]
 _EXPIRY_SECONDS = {
+    "paused": 1800,
     "awaiting_clarification": 1800, "failed": 1800, "unable_to_assess": 1800, "cancelled": 1800, "completed": 3600,
 }
 _WORKSPACE_NAME = re.compile(r"assessment-[0-9a-f]{32}")
@@ -72,6 +75,7 @@ class EvaluationSnapshot:
     report: AssessmentReport | None
     attempt_id: str
     cancellation_pending: bool = False
+    usage_error: str | None = None
 
 
 @dataclass
@@ -94,6 +98,9 @@ class _Evaluation:
     worker: Thread | None = None
     stop: Event = field(default_factory=Event)
     attempt_id: str = ""
+    usage_error: str | None = None
+    unsettled_replies: dict = field(default_factory=dict)
+    retry_pending: bool = False
 
     @property
     def cancellation_pending(self) -> bool:
@@ -103,14 +110,14 @@ class _Evaluation:
         """Return a snapshot of the current evaluation state."""
         return EvaluationSnapshot(
             self.id, self.state, self.stage, self.clarification_id, self.model_options, self.outcome, self.report,
-            self.attempt_id, self.cancellation_pending,
+            self.attempt_id, self.cancellation_pending, self.usage_error,
         )
 
 
 class EvaluationLifecycle:
     def __init__(
         self, root: Path | None = None, *, clock: Callable[[], float] = monotonic,
-        running_timeout: float | None = None,
+        running_timeout: float | None = None, usage=None,
     ):
         self._root = root if root is not None else Path(gettempdir()) / "donapt-assessments"
         self._root.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -120,9 +127,11 @@ class EvaluationLifecycle:
         self._root_lock = _lock_workspace_root(self._root)
         self._clock = clock
         self._running_timeout = running_timeout
+        self.usage = usage
         self._lock = Condition()
         self._sessions: dict[str, _Evaluation] = {}
         self._start_requests: dict[str, dict[str, tuple[bytes, str | None, str | None, int | None, str]]] = {}
+        self._pending_admissions: dict[tuple[str, str], tuple[bytes, str]] = {}
         self._released_workspaces: set[Path] = set()
         self._pending_cleanup: set[Path] = set()
         self._cleaning = 0
@@ -142,7 +151,7 @@ class EvaluationLifecycle:
         self, session_id: str, initial: InitialAssessmentInput, *, attempt_id: str | None = None,
         start_key: str | None = None,
         evaluation_id: str | None = None, require_new: bool = False,
-        utc_offset_minutes: int | None = None,
+        utc_offset_minutes: int | None = None, visitor: str | None = None,
     ) -> EvaluationSnapshot:
         """Start once for each request key or resume an evaluation from review."""
         if not session_id:
@@ -178,12 +187,12 @@ class EvaluationLifecycle:
                     return previous.snapshot()
                 if evaluation_id is not None and previous.state == "cancelled" and previous.worker is not None:
                     raise CancellationPending()
-                snapshot = self._retry_current(previous, initial, fingerprint)
+                snapshot = self._retry_current(previous, initial, fingerprint, visitor=visitor, start_key=start_key)
             else:
                 if previous is not None and (previous.worker is not None
                                              or previous.state in ("running", "awaiting_clarification")):
                     raise StartConflict("The session already has an active evaluation.")
-                snapshot = self._start_new(session_id, initial, fingerprint, previous)
+                snapshot = self._start_new(session_id, initial, fingerprint, previous, visitor, start_key)
             if start_key is not None:
                 self._start_requests.setdefault(session_id, {})[start_key] = (
                     fingerprint, attempt_id, evaluation_id, utc_offset_minutes, snapshot.id,
@@ -204,6 +213,7 @@ class EvaluationLifecycle:
 
     def _retry_current(
         self, entry: _Evaluation, initial: InitialAssessmentInput | None, fingerprint: bytes | None,
+        *, visitor: str | None = None, start_key: str | None = None,
     ) -> EvaluationSnapshot:
         """Apply the same rules to a retry or a submission from review."""
         if entry.state == "abandoned":
@@ -214,13 +224,21 @@ class EvaluationLifecycle:
                 raise StartConflict("The session already has an active evaluation.")
             return entry.snapshot()
         if initial is not None and fingerprint is not None and (changed or entry.state == "cancelled"):
-            return self._start_new(entry.session_id, initial, fingerprint, entry)
+            return self._start_new(entry.session_id, initial, fingerprint, entry, visitor, start_key)
+        if entry.state == "paused":
+            entry.state = "running"
+            entry.usage_error = None
+            entry.last_activity = self._clock()
+            entry.attempt_id = ""
+            self._launch(entry)
+            return entry.snapshot()
         if entry.state == "failed":
             return self._resume(entry)
         return entry.snapshot()
 
     def _start_new(
         self, session_id: str, initial: InitialAssessmentInput, fingerprint: bytes, previous: _Evaluation | None,
+        visitor: str | None, start_key: str | None,
     ) -> EvaluationSnapshot:
         """Start a new assessment and discard the previous one, if it exists."""
         identifier = uuid4().hex
@@ -234,13 +252,27 @@ class EvaluationLifecycle:
             entry.workflow = AssessmentWorkflow(
                 initial, workspace=workspace, on_stage=lambda stage: self._set_stage(entry, stage),
             )
+            lease = None
+            if self.usage is not None:
+                if visitor is None or start_key is None:
+                    raise StoreUnavailable()
+                pending_key = (session_id, start_key)
+                saved_form, lease = self._pending_admissions.setdefault(pending_key, (fingerprint, new_reservation()))
+                if saved_form != fingerprint:
+                    raise StartKeyConflict("This start request key was used with different data.")
+                try:
+                    self.usage.admit(visitor, start_key, lease)
+                except AssessmentLimit:
+                    del self._pending_admissions[pending_key]
+                    raise
+                del self._pending_admissions[pending_key]
         except Exception:
             self._released_workspaces.add(workspace)
             raise
         if previous is not None:
             self._stop(previous, "abandoned")
         self._sessions[session_id] = entry
-        self._launch(entry)
+        self._launch(entry, lease=lease)
         return entry.snapshot()
 
     def _resume(self, entry: _Evaluation) -> EvaluationSnapshot:
@@ -248,6 +280,7 @@ class EvaluationLifecycle:
         entry.state = "running"
         entry.outcome = None
         entry.last_activity = self._clock()
+        entry.retry_pending = True
         self._launch(entry, retry=True)
         return entry.snapshot()
 
@@ -334,6 +367,9 @@ class EvaluationLifecycle:
             if entry is not None:
                 self._stop(entry, "abandoned")
             self._start_requests.pop(session_id, None)
+            for key in tuple(self._pending_admissions):
+                if key[0] == session_id:
+                    del self._pending_admissions[key]
 
     def expire(self) -> None:
         with self._update():
@@ -353,6 +389,7 @@ class EvaluationLifecycle:
             for entry in tuple(self._sessions.values()):
                 self._stop(entry, "abandoned")
             self._start_requests.clear()
+            self._pending_admissions.clear()
         self._janitor.join()
         for worker in workers:
             worker.join()
@@ -409,14 +446,14 @@ class EvaluationLifecycle:
         self._stop(entry, "abandoned")
         return True
 
-    def _launch(self, entry: _Evaluation, *, retry: bool = False) -> None:
+    def _launch(self, entry: _Evaluation, *, retry: bool = False, lease: str | None = None) -> None:
         """Start the worker thread responsible for processing the evaluation."""
         workflow = entry.workflow
         if workflow is None:
             raise RuntimeError("The evaluation workflow is not available.")
         if retry or not entry.attempt_id:
             entry.attempt_id = uuid4().hex
-        worker = Thread(target=self._run, args=(entry, workflow, retry), name=f"donapt-{entry.id}", daemon=True)
+        worker = Thread(target=self._run, args=(entry, workflow, lease), name=f"donapt-{entry.id}", daemon=True)
         entry.worker = worker
         try:
             worker.start()
@@ -425,6 +462,8 @@ class EvaluationLifecycle:
             entry.state = "failed"
             entry.outcome = "Something went wrong"
             entry.last_activity = self._clock()
+            if lease is not None:
+                self.usage.close(lease)
             _LOGGER.warning("Could not start evaluation worker: %s", type(error).__name__)
 
     def _set_stage(self, entry: _Evaluation, stage: ProcessingStage) -> None:
@@ -433,25 +472,41 @@ class EvaluationLifecycle:
             check_cancelled()
             entry.stage = stage
 
-    def _run(self, entry: _Evaluation, workflow: AssessmentWorkflow, retry: bool) -> None:
+    def _run(self, entry: _Evaluation, workflow: AssessmentWorkflow, lease: str | None) -> None:
         options = ()
         failed = False
+        usage_error = None
         try:
             with cancellation_scope(entry.stop.is_set):
                 check_cancelled()
-                options = workflow.retry(entry.stage) if retry else workflow.advance()
+                if self.usage is not None and lease is None:
+                    lease = new_reservation()
+                    self.usage.open(lease)
+                with usage_scope(self.usage, lease, entry.unsettled_replies):
+                    resume_failed_stage = entry.retry_pending
+                    entry.retry_pending = False
+                    options = workflow.retry(entry.stage) if resume_failed_stage else workflow.advance()
+        except AssessmentLimit:
+            usage_error = "assessment_limit"
+        except StoreUnavailable:
+            usage_error = "assessment_unavailable"
         except OperationCancelled:
             failed = True
         except Exception as error:
             _LOGGER.warning("Evaluation worker failed in %s: %s", entry.stage, type(error).__name__)
             failed = True
         finally:
+            if lease is not None:
+                self.usage.close(lease, entry.unsettled_replies.values())
             with self._update():
                 entry.worker = None
                 if entry.stop.is_set():
                     if entry.state == "cancelled":
                         entry.last_activity = self._clock()
                     self._release(entry)
+                elif usage_error:
+                    entry.usage_error = usage_error
+                    self._finish(entry, "paused", None)
                 elif failed:
                     self._finish(entry, "failed", "Something went wrong")
                 elif options:
@@ -490,6 +545,7 @@ class EvaluationLifecycle:
             self._release(entry)
 
     def _release(self, entry: _Evaluation) -> None:
+        entry.unsettled_replies.clear()
         if entry.workflow is not None:
             entry.workflow = None
             self._released_workspaces.add(entry.workspace)

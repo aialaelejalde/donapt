@@ -8,7 +8,9 @@ import socket
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -20,12 +22,14 @@ import requests
 from urllib3.exceptions import ReadTimeoutError
 
 from backend.document_search.download import download_pdf
-from backend.integrations import exa, ocr, openai, pdf_extraction, pdf_isolation, pdf_worker, public_web
+from backend.integrations import exa, firestore, ocr, openai, pdf_extraction, pdf_isolation, pdf_worker, public_web
 from backend.integrations import temporary_process
+from backend.integrations.firestore import StoreUnavailable
 from backend.integrations.pdf_extraction import extract_pdf_pages
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PublicHttpsAdapter, PublicWeb, UnsafeAddress
 from backend.integrations.temporary_process import WorkerError
+from backend.integrations.usage import AssessmentLimit, Usage, billable, new_reservation, usage_scope
 
 
 @pytest.fixture
@@ -1211,3 +1215,239 @@ for key, value in expected.items():
     assert resource.getrlimit(getattr(resource, 'RLIMIT_' + key)) == (value, value)
 """
     subprocess.run([sys.executable, "-c", program, operation, str(memory)], check=True, timeout=5)
+
+
+@pytest.fixture
+def ledger(usage_store):
+    times = [datetime(2026, 12, 31, 23, 59, tzinfo=UTC)]
+    return Usage(usage_store, lambda: times[0]), times
+
+
+def test_admission_limits_apply_atomically_to_concurrent_visitors(ledger):
+    usage, _ = ledger
+    barrier = threading.Barrier(12)
+
+    def admit(index):
+        barrier.wait(5)
+        try:
+            usage.admit(str(index // 3), str(index), new_reservation())
+            return True
+        except AssessmentLimit:
+            return False
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(admit, range(12)))
+    assert sum(results) == 6
+    assert all(sum(results[i:i + 3]) <= 2 for i in range(0, 12, 3))
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 12_000_000}
+
+
+def test_admission_and_call_replays_do_not_consume_quota_twice(ledger):
+    usage, _ = ledger
+    lease = new_reservation()
+    usage.admit("visitor", "request", lease)
+    usage.admit("visitor", "request", lease)
+    with pytest.raises(AssessmentLimit):
+        usage.admit("visitor", "request", new_reservation())
+    usage.authorize(lease, "call", 3_000_000)
+    usage.authorize(lease, "call", 3_000_000)
+    usage.settle(lease, "call", 4000)
+    usage.settle(lease, "call", 4000)
+    usage.close(lease)
+    usage.close(lease)
+    assert usage.store.get("usage_days/2026-12-31") == {"count": 1}
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 0, "spent": 4000}
+
+
+def test_call_uses_month_of_authorization_and_day_limits_restart_in_utc(ledger):
+    usage, times = ledger
+    lease = new_reservation()
+    usage.admit("visitor", "request", lease)
+    usage.authorize(lease, "before", 8000)
+    times[0] += timedelta(minutes=1)
+    usage.settle(lease, "before", 4000)
+    usage.authorize(lease, "after", 8000)
+    usage.settle(lease, "after", 5000)
+    usage.close(lease)
+    usage.admit("visitor", "next", new_reservation())
+    assert usage.store.get("usage_days/2027-01-01") == {"count": 1}
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 0, "spent": 4000}
+    assert usage.store.get("usage_months/2027-01") == {"reserved": 2_000_000, "spent": 5000}
+
+
+def test_recovery_charges_only_unresolved_calls_and_rejects_an_expired_lease(ledger):
+    usage, times = ledger
+    lease = new_reservation()
+    usage.admit("visitor", "request", lease)
+    usage.authorize(lease, "unknown", 8000)
+    times[0] += timedelta(minutes=1)
+    usage.sweep()
+    times[0] += timedelta(minutes=4)
+    assert lease not in usage.store.expired(int(times[0].timestamp()))
+    times[0] += timedelta(minutes=1)
+    with pytest.raises(StoreUnavailable):
+        usage.authorize(lease, "another", 100)
+    other_instance = Usage(usage.store, lambda: times[0])
+    other_instance.sweep()
+    other_instance.sweep()
+    usage.settle(lease, "unknown", 3000)
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 0, "spent": 8000}
+
+
+def test_failed_accounting_pauses_and_reuses_response_without_another_send(ledger, monkeypatch):
+    usage, _ = ledger
+    first, second = new_reservation(), new_reservation()
+    usage.open(first)
+    usage.open(second)
+    response = {"cost": 123}
+    send = Mock(return_value=response)
+    replies = {}
+    with usage_scope(usage, first, replies), monkeypatch.context() as patch:
+        patch.setattr(usage, "settle", Mock(side_effect=StoreUnavailable))
+        with pytest.raises(StoreUnavailable):
+            billable(send, 4000, lambda reply: reply["cost"], ("exa", "request"))
+    with usage_scope(usage, second, replies):
+        assert billable(send, 4000, lambda reply: reply["cost"], ("exa", "request")) == response
+    assert usage.store.get("usage_months/2026-12")["spent"] == 123
+    send.assert_called_once()
+
+
+def test_openai_reserves_and_accounts_for_timed_response_in_parent(ledger, monkeypatch):
+    usage, _ = ledger
+    lease = new_reservation()
+    usage.open(lease)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    monkeypatch.setattr(openai, "count_input_tokens", Mock(side_effect=AssertionError("Already counted")))
+
+    def timed(operation, payload):
+        assert usage.store.get("usage_months/2026-12")["reserved"] == 1450
+        return temporary_process.run_timed(operation, 15, payload)
+
+    with usage_scope(usage, lease, {}):
+        openai.metered_response({"model": "gpt-6.1-terra", "max_output_tokens": 40}, _offline_openai, 1000,
+                                timed=timed)
+    usage.close(lease)
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 0, "spent": 315}
+
+
+def _offline_openai(payload, *, send_before):
+    assert send_before > 0
+    assert payload["service_tier"] == "default"
+    return {"usage": {"input_tokens": 1000, "output_tokens": 10,
+                      "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 100}}}
+
+
+def test_unknown_cost_is_charged_at_the_reserved_maximum_after_timeout(ledger):
+    usage, _ = ledger
+    lease = new_reservation()
+    usage.open(lease)
+    with usage_scope(usage, lease, {}), pytest.raises(TimeoutError):
+        billable(Mock(side_effect=TimeoutError), 4000, Mock(), ("exa", "request"))
+    usage.close(lease)
+    assert usage.store.get("usage_months/2026-12") == {"reserved": 0, "spent": 4000}
+
+
+def test_call_is_not_sent_when_monthly_budget_cannot_cover_its_maximum(ledger):
+    usage, _ = ledger
+    usage.store.put("usage_months/2026-12", {"spent": 14_999_999})
+    lease = new_reservation()
+    usage.open(lease)
+    send = Mock()
+    with usage_scope(usage, lease, {}), pytest.raises(AssessmentLimit):
+        billable(send, 4000, Mock(), ("exa", "request"))
+    send.assert_not_called()
+    assert usage.store.get("usage_months/2026-12") == {"spent": 14_999_999}
+
+
+def test_recovery_racing_with_settlement_never_charges_twice(ledger):
+    usage, times = ledger
+    lease = new_reservation()
+    usage.open(lease)
+    usage.authorize(lease, "call", 8000)
+    times[0] += timedelta(minutes=5)
+    other_instance = Usage(usage.store, lambda: times[0])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recover = pool.submit(other_instance.sweep)
+        settle = pool.submit(usage.settle, lease, "call", 4000)
+        recover.result(5)
+        settle.result(5)
+    account = usage.store.get("usage_months/2026-12")
+    assert account["reserved"] == 0 and account["spent"] in (4000, 8000)
+
+
+def test_firestore_uses_firebase_environment_names_for_authentication_and_project(monkeypatch):
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "test-project")
+    monkeypatch.setenv("FIREBASE_API_KEY", "test-key")
+    monkeypatch.setenv("FIREBASE_EMAIL", "backend@example.test")
+    monkeypatch.setenv("FIREBASE_PASSWORD", "test-password")
+    request = Mock(side_effect=[{"idToken": "test-token", "expiresIn": "3600"}, []])
+    monkeypatch.setattr(firestore, "_request", request)
+
+    assert firestore.Firestore().expired(0) == []
+    auth, query = request.call_args_list
+    assert auth.kwargs["params"] == {"key": "test-key"}
+    assert auth.kwargs["json"] == {
+        "email": "backend@example.test", "password": "test-password", "returnSecureToken": True,
+    }
+    assert query.args[0].endswith("/projects/test-project/databases/(default)/documents:runQuery")
+    assert query.kwargs["headers"] == {"Authorization": "Bearer test-token"}
+
+
+def test_firestore_transaction_rereads_after_conflict_and_commits_with_fresh_preconditions(monkeypatch):
+    store = firestore.Firestore()
+    path = "usage_days/2026-12-31"
+    name = store._database + "/documents/" + path
+    guard = store._database + "/documents/usage_visitors/absent"
+    first = {"name": name, "updateTime": "2026-12-31T12:00:00Z", "fields": {"count": {"integerValue": "4"}}}
+    second = first | {"updateTime": "2026-12-31T12:00:01Z", "fields": {"count": {"integerValue": "8"}}}
+    post = Mock(side_effect=[
+        {"found": first}, [{"missing": guard}], firestore.TransactionConflict(),
+        [{"found": second}], {"missing": guard}, {},
+    ])
+    monkeypatch.setattr(store, "_post", post)
+
+    def increment(tx):
+        current = tx.get(path)
+        assert tx.get("usage_visitors/absent") == {}
+        assert tx.get(path) == current
+        tx.put(path, {"count": current["count"] + 1})
+
+    store.transact(increment)
+    assert [entry.args[0] for entry in post.call_args_list] == ["batchGet", "batchGet", "commit"] * 2
+    for read, count, call_index in ((first, "5", 2), (second, "9", 5)):
+        assert post.call_args_list[call_index].args[1] == {"writes": [
+            {"update": {"name": name, "fields": {"count": {"integerValue": count}}},
+             "currentDocument": {"updateTime": read["updateTime"]}},
+            {"verify": guard, "currentDocument": {"exists": False}},
+        ]}
+
+
+def test_firestore_transaction_creates_missing_documents_and_verifies_unchanged_reads(monkeypatch):
+    store = firestore.Firestore()
+    path = "usage_days/new"
+    name = store._database + "/documents/" + path
+    dependency = store._database + "/documents/usage_days/observed"
+    version = "2026-12-31T12:00:00Z"
+    post = Mock(side_effect=[{"found": {"name": dependency, "updateTime": version}}, {"missing": name}, {}])
+    monkeypatch.setattr(store, "_post", post)
+
+    def create(tx):
+        tx.get("usage_days/observed")
+        tx.put(path, {"count": 1})
+
+    store.transact(create)
+    assert post.call_args.args == ("commit", {"writes": [
+        {"verify": dependency, "currentDocument": {"updateTime": version}},
+        {"update": {"name": name, "fields": {"count": {"integerValue": "1"}}},
+         "currentDocument": {"exists": False}},
+    ]})
+
+
+@pytest.mark.parametrize(("http", "status"), [
+    (400, "FAILED_PRECONDITION"), (409, "ALREADY_EXISTS"), (409, "ABORTED"),
+])
+def test_firestore_commit_recognizes_concurrency_errors(http, status, monkeypatch):
+    response = reply(http, {}, json.dumps({"error": {"status": status}}).encode())
+    monkeypatch.setattr(firestore.requests, "post", Mock(return_value=response))
+    with pytest.raises(firestore.TransactionConflict):
+        firestore._request("https://firestore.googleapis.com/v1/test/documents:commit")

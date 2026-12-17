@@ -9,8 +9,10 @@ from time import monotonic
 
 from backend.document_identity.identity import DocumentIdentity
 from backend.document_search.provenance import DocumentCandidate, inspection_failures
+from backend.integrations.firestore import StoreUnavailable
 from backend.integrations.processing_interruption import check_cancelled
 from backend.integrations.public_web import UnsafeAddress, prepare_https_url, validated_https_hostname
+from backend.integrations.usage import AssessmentLimit
 from backend.legal_review.interpreter import PdfReview, WebReview
 from backend.settings import MATCHED_DOCUMENT_TARGET, MAX_REVIEWS_PER_QUERY
 
@@ -154,7 +156,11 @@ class DocumentCollection:
                 query = self._retry_searches.popleft() if self._retry_searches else next(self._queries, None)
                 if query is None:
                     return None
-                self._run_query(query)
+                try:
+                    self._run_query(query)
+                except (AssessmentLimit, StoreUnavailable):
+                    self._retry_searches.appendleft(query)
+                    raise
                 continue
             candidate = self._candidates.popleft()
             try:

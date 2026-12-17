@@ -14,6 +14,7 @@ from backend.workflow.lifecycle import EvaluationNotFound
 
 COOKIE = "__Host-donapt"
 IDLE_TIMEOUT = 30 * 60
+COOKIE_DURATION = 30 * 24 * 60 * 60
 MAX_STORED_SEARCHES = 5
 
 
@@ -32,11 +33,11 @@ class BrowserSession:
 
 
 class BrowserSessions:
-    def __init__(self, lifecycle, clock):
+    def __init__(self, lifecycle, clock, cookie_key=None):
         self.lifecycle = lifecycle
         self.clock = clock
         self._lock = Lock()
-        self._cookie_key = token_bytes(32)
+        self._cookie_key = cookie_key if cookie_key is not None else token_bytes(32)
         self._sessions: dict[str, BrowserSession] = {}
 
     def issue_cookie(self) -> str:
@@ -68,6 +69,11 @@ class BrowserSessions:
                     if existing.evaluation_id is None:
                         existing.last_activity = self.clock()
                     return existing, False
+
+    def visitor(self, cookie: str | None) -> str:
+        if cookie is None or not self.valid_cookie(cookie):
+            raise APIError(403, "invalid_browser_cookie")
+        return cookie.split(".", 1)[0]
 
     def find(self, cookie: str | None) -> BrowserSession | None:
         with self._lock:

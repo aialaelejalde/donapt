@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.environmental_data.location import Location
+from backend.integrations.firestore import StoreUnavailable
 from backend.integrations.open_meteo import OpenMeteoError
+from backend.integrations.usage import AssessmentLimit
 from backend.reporting.report import AssessmentReport, ReportCategory, ReportFinding, ReportSource
 from backend.web import routes
 from backend.workflow import lifecycle
@@ -29,7 +31,7 @@ REPORT = AssessmentReport(
 
 
 @pytest.fixture
-def web(tmp_path, monkeypatch):
+def web(tmp_path, monkeypatch, usage_store):
     state = SimpleNamespace(now=0, workflows=[], entered=Event(), release=Event(), mode="completed")
 
     class Workflow:
@@ -49,6 +51,8 @@ def web(tmp_path, monkeypatch):
                 return (SimpleNamespace(name="X100-A"),)
             if state.mode == "failed":
                 raise RuntimeError("private upstream error")
+            if state.mode == "paused":
+                raise AssessmentLimit()
             if state.mode == "unable":
                 self.outcome = "Unable to assess"
             else:
@@ -65,7 +69,9 @@ def web(tmp_path, monkeypatch):
             self.answers.append((choice, model))
 
     monkeypatch.setattr(lifecycle, "AssessmentWorkflow", Workflow)
-    app = create_app(origin=ORIGIN, temporary_root=tmp_path, clock=lambda: state.now)
+    monkeypatch.setenv("DONAPT_COOKIE_KEY", "01" * 32)
+    app = create_app(origin=ORIGIN, temporary_root=tmp_path, clock=lambda: state.now,
+                     usage_factory=lambda: usage_store)
     with TestClient(app, base_url=ORIGIN) as client:
         state.sessions = app.state.sessions
         try:
@@ -159,12 +165,91 @@ def test_welcome_sets_secure_host_only_cookie_without_opening_session(web):
     assert response.status_code == 204
     cookie = response.headers["Set-Cookie"]
     assert cookie.startswith(COOKIES + "=")
-    assert {"secure", "httponly", "samesite=lax", "path=/"} <= {
+    assert {"secure", "httponly", "samesite=lax", "path=/", "max-age=2592000"} <= {
         part.strip().lower() for part in cookie.split(";")[1:]
     }
     assert response.headers["Cache-Control"] == "no-store"
     assert state.sessions.find(client.cookies.get(COOKIES)) is None
-    assert "set-cookie" not in client.get("/", headers={"X-Donapt-Bootstrap": "1"}).headers
+    renewed = client.get("/", headers={"X-Donapt-Bootstrap": "1"})
+    assert renewed.headers["set-cookie"] == cookie
+
+
+def test_availability_and_review_reject_third_assessment_after_abandoning_sessions(web, submission, usage_store):
+    client, _ = web
+    assert client.get(f"{API}/availability").status_code == 403
+    for key in ("first", "second"):
+        headers, interaction = _open(client)
+        assert client.get(f"{API}/availability").status_code == 204
+        reply = client.post(f"{API}/evaluations", headers=headers | {"Idempotency-Key": key}, json=submission)
+        assert reply.status_code == 202
+        assert client.post(f"{API}/session/abandon", headers=headers, json={"interaction_id": interaction}).status_code == 204
+    headers, _ = _open(client)
+    assert client.get(f"{API}/availability").json()["error"]["code"] == "assessment_limit"
+    denied = client.post(f"{API}/evaluations", headers=headers | {"Idempotency-Key": "third"}, json=submission)
+    assert denied.status_code == 429 and denied.json()["error"]["code"] == "assessment_limit"
+    assert sum(value["count"] for key, value in usage_store.records.items() if key.startswith("usage_days/")) == 2
+
+
+def test_firestore_failure_blocks_availability_and_same_request_can_recover(web, submission, usage_store, monkeypatch):
+    client, _ = web
+    headers, _ = _open(client)
+    headers |= {"Idempotency-Key": "start"}
+    original = usage_store.transact
+
+    def offline(_operation):
+        raise StoreUnavailable()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_store, "transact", offline)
+        assert client.get(f"{API}/availability").json()["error"]["code"] == "assessment_unavailable"
+        denied = client.post(f"{API}/evaluations", headers=headers, json=submission)
+        assert denied.status_code == 503 and denied.json()["error"]["code"] == "assessment_unavailable"
+
+    def commit_without_answer(operation):
+        original(operation)
+        raise StoreUnavailable()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_store, "transact", commit_without_answer)
+        assert client.post(f"{API}/evaluations", headers=headers, json=submission).status_code == 503
+    assert client.post(f"{API}/evaluations", headers=headers, json=submission).status_code == 202
+    assert sum(value["count"] for key, value in usage_store.records.items() if key.startswith("usage_days/")) == 1
+
+
+def test_budget_pause_preserves_workflow_and_resubmission_does_not_consume_turn(web, submission, usage_store):
+    client, state = web
+    state.mode = "paused"
+    headers, _ = _open(client)
+    path, attempt = _start(client, headers, submission)
+    result = _wait(client, path, headers, lambda data: data["state"] == "paused")
+    assert result["usage_error"] == "assessment_limit"
+    state.mode = "completed"
+    reply = client.post(path + "/resubmit", headers=headers | {"Idempotency-Key": "resume"},
+                        json=submission | {"attempt_id": attempt})
+    assert reply.headers["Location"] == path and reply.json()["attempt_id"] != attempt
+    _wait(client, path, headers, lambda data: data["state"] == "completed")
+    assert len(state.workflows) == 1
+    assert sum(value["count"] for key, value in usage_store.records.items() if key.startswith("usage_days/")) == 1
+
+
+def test_clarification_answer_survives_budget_pause_without_another_turn(web, submission, usage_store):
+    client, state = web
+    state.mode = "clarification"
+    headers, _ = _open(client)
+    path, attempt = _start(client, headers, submission)
+    waiting = _wait(client, path, headers, lambda data: data["state"] == "awaiting_clarification")
+    state.mode = "paused"
+    answer_url = f"{path}/clarifications/{waiting['clarification']['id']}/answer"
+    answer = {"attempt_id": attempt, "choice": "detected", "model": "X100-A"}
+    assert client.post(answer_url, headers=headers, json=answer).status_code == 202
+    _wait(client, path, headers, lambda data: data["state"] == "paused")
+    state.mode = "completed"
+    reply = client.post(path + "/resubmit", headers=headers | {"Idempotency-Key": "continue"},
+                        json=submission | {"attempt_id": attempt})
+    assert reply.headers["Location"] == path
+    _wait(client, path, headers, lambda data: data["state"] == "completed")
+    assert len(state.workflows) == 1 and state.workflows[0].answers == [("detected", "X100-A")]
+    assert sum(value["count"] for key, value in usage_store.records.items() if key.startswith("usage_days/")) == 1
 
 
 def test_session_rejects_missing_or_tampered_browser_cookie(web):

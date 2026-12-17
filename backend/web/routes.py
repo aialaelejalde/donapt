@@ -31,6 +31,13 @@ _LOGGER = logging.getLogger(__name__)
 _PDF_LOCK = Lock()
 
 
+@router.get("/availability", status_code=204)
+def availability(request: Request):
+    sessions = request.app.state.sessions
+    sessions.lifecycle.usage.available(sessions.visitor(request.cookies.get(COOKIE)))
+    return Response(status_code=204)
+
+
 @router.post("/session")
 def open_session(request: Request, response: Response):
     sessions = request.app.state.sessions
@@ -47,7 +54,7 @@ def heartbeat(request: Request, activity: Literal["automatic", "explicit"] = "au
         if session.evaluation_id is None:
             session.last_activity = sessions.clock()
         else:
-            states = ("completed", "cancelled", "failed", "unable_to_assess") if activity == "explicit" else ("completed",)
+            states = ("completed", "cancelled", "failed", "unable_to_assess", "paused") if activity == "explicit" else ("completed",)
             sessions.lifecycle.touch(session.id, session.evaluation_id, states=states)
     return Response(status_code=204)
 
@@ -244,6 +251,7 @@ def _submit(request: Request, payload: Submission, *, evaluation_id=None, attemp
             snapshot = sessions.lifecycle.start(
                 session.id, initial, start_key=key, attempt_id=attempt_id, evaluation_id=evaluation_id,
                 require_new=evaluation_id is None, utc_offset_minutes=payload.utc_offset_minutes,
+                visitor=sessions.visitor(session.cookie),
             )
         except StartKeyConflict:
             raise APIError(409, "idempotency_conflict") from None
@@ -301,6 +309,8 @@ def _public(snapshot: EvaluationSnapshot) -> dict:
     if snapshot.state == "abandoned":
         raise APIError(404, "not_found")
     data = {"id": snapshot.id, "attempt_id": snapshot.attempt_id, "state": snapshot.state}
+    if snapshot.usage_error is not None:
+        data["usage_error"] = snapshot.usage_error
     if snapshot.state == "awaiting_clarification":
         data["clarification"] = {
             "id": snapshot.clarification_id, "options": [{"model": model} for model in snapshot.model_options],

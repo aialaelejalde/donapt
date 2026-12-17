@@ -8,6 +8,10 @@ import {element, fieldMessage, icon, initializeForm, renderProgress, renderRevie
 import {initializeLocation} from "./location.js";
 
 const screens = ["welcome", "equipment", "facility", "review", "processing", "clarification", "error", "report"];
+const usageMessages = {
+    assessment_limit: "The assessment limit has been reached. Please try again later.",
+    assessment_unavailable: "Assessments are temporarily unavailable. Please try again later.",
+};
 const supported = Boolean(navigator.locks?.request && globalThis.crypto?.randomUUID);
 const state = {
     tab: supported ? crypto.randomUUID().replaceAll("-", "") : "",
@@ -47,6 +51,7 @@ const assessment = createAssessment(state, {
 history.replaceState({screen: "welcome", index}, "");
 
 function show(screen, reason, push = false, focus = true) {
+    const showInterruptedNotice = state.screen === "processing" && screen === "review" && usageMessages[reason];
     disposeLocation?.();
     disposeLocation = undefined;
     state.screen = screen;
@@ -60,7 +65,10 @@ function show(screen, reason, push = false, focus = true) {
     if (progress) renderProgress(progress);
     if (screen === "welcome") configureWelcome();
     if (screen === "equipment" || screen === "facility") configureForm(screen);
-    if (screen === "review") renderReview(main, state.draft, countryName());
+    if (screen === "review") {
+        renderReview(main, state.draft, countryName());
+        if (usageMessages[reason]) reviewMessage(reason);
+    }
     if (screen === "clarification") assessment.clarification(main);
     if (screen === "error") renderError(reason);
     if (screen === "report") renderReport(main, state.report);
@@ -69,8 +77,14 @@ function show(screen, reason, push = false, focus = true) {
     if (push) history.pushState(entry, "");
     else history.replaceState(entry, "");
     if (focus) {
-        window.scrollTo(0, 0);
-        main.querySelector("h1").focus({preventScroll: true});
+        if (showInterruptedNotice) {
+            const notice = main.querySelector("#assessment-notice");
+            notice.focus({preventScroll: true});
+            notice.scrollIntoView({block: "end"});
+        } else {
+            window.scrollTo(0, 0);
+            main.querySelector("h1").focus({preventScroll: true});
+        }
     }
     updateLeaveWarning();
 }
@@ -78,8 +92,16 @@ function show(screen, reason, push = false, focus = true) {
 function configureWelcome() {
     main.querySelector("#copyright-year").textContent = new Date().getFullYear();
     const button = main.querySelector('[data-action="open"]');
-    button.disabled = !supported || leaving;
+    button.disabled = true;
     if (!supported) welcomeMessage("Please open donapt in an up-to-date web browser.");
+    else if (!leaving) assessment.prepareBrowser().then(() => assessment.request("/availability"))
+        .then(() => {
+            if (button.isConnected && !leaving) button.disabled = false;
+        }).catch(error => {
+            if (button.isConnected && error.name !== "AbortError") {
+                welcomeMessage(usageMessages[error.code] || usageMessages.assessment_unavailable);
+            }
+        });
 }
 
 function welcomeMessage(text, error = false) {
@@ -87,6 +109,12 @@ function welcomeMessage(text, error = false) {
     message.hidden = false;
     message.textContent = text;
     message.classList.toggle("error-text", error);
+}
+
+function reviewMessage(code) {
+    const message = main.querySelector("#assessment-notice");
+    message.textContent = usageMessages[code];
+    message.hidden = false;
 }
 
 function countryName() {
@@ -134,6 +162,10 @@ async function action(button, operation, label) {
 function failure(error) {
     if (error.name === "AbortError") return;
     if (error.status === 404 && state.interaction) return expired();
+    if (state.screen === "review" && usageMessages[error.code]) {
+        reviewMessage(error.code);
+        return;
+    }
     if (state.screen === "welcome") {
         if (error.code === "session_in_use") {
             welcomeMessage("An assessment is already open in another tab. Please return to that tab.");
@@ -369,6 +401,3 @@ window.addEventListener("pageshow", event => {
 });
 
 show("welcome", undefined, false, false);
-if (supported) assessment.prepareBrowser().catch(() => {
-    if (state.screen === "welcome") welcomeMessage("Something went wrong. Please try again.", true);
-});

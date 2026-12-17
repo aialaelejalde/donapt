@@ -1,0 +1,19 @@
+// Rules for controlling access to Firestore data used to
+// track assessment counts and API spending.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{collection}/{record} {
+      allow get, create, update: if isBackend()
+        && collection in [
+          'usage_days', 'usage_visitors', 'usage_months',
+          'usage_receipts', 'usage_reservations', 'usage_calls'
+        ];
+      allow list: if isBackend() && collection == 'usage_reservations';
+    }
+
+    function isBackend() {
+      return request.auth != null && request.auth.uid == 'REPLACE_WITH_BACKEND_UID';
+    }
+  }
+}

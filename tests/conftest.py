@@ -3,11 +3,43 @@
 import json
 import os
 import socket
+from copy import deepcopy
 from inspect import getsource
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 import pytest
+
+
+class MemoryUsageStore:
+    def __init__(self):
+        self.records = {}
+        self.lock = Lock()
+
+    def transact(self, operation):
+        with self.lock:
+            tx = MemoryUsageStore()
+            tx.records = deepcopy(self.records)
+            result = operation(tx)
+            self.records = tx.records
+            return result
+
+    def get(self, path):
+        return deepcopy(self.records.get(path, {}))
+
+    def put(self, path, values):
+        self.records[path] = deepcopy(values)
+
+    def expired(self, now):
+        with self.lock:
+            return [path for path, record in self.records.items()
+                    if path.startswith("usage_reservations/") and record.get("expires", now + 1) <= now]
+
+
+@pytest.fixture
+def usage_store():
+    return MemoryUsageStore()
 
 
 def _blocked(*args, **kwargs):

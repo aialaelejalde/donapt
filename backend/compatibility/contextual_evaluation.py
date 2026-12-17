@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from backend.compatibility.schema import ContextualResponse
-from backend.integrations.openai import completed_output, count_input_tokens, create_response, read_output_json
+from backend.integrations.openai import completed_output, count_input_tokens, create_response, metered_response, read_output_json
 from backend.integrations.temporary_process import SafeWorkerError, WorkerError, run_timed
 from backend.settings import (
     COMPATIBILITY_INPUT_TOKENS, COMPATIBILITY_MODEL, COMPATIBILITY_OUTPUT_TOKENS,
@@ -54,7 +54,10 @@ def evaluate(context):
         cause = "Input limit exceeded" if type(count) is int and count > COMPATIBILITY_INPUT_TOKENS else "Invalid count"
         raise ContextualFailure("input_budget_not_verified_or_exceeded", cause)
     try:
-        response = run_timed(create_response, COMPATIBILITY_TIMEOUT, request, COMPATIBILITY_TIMEOUT)
+        response = metered_response(
+            request, create_response, count,
+            timed=lambda send, payload: run_timed(send, COMPATIBILITY_TIMEOUT, payload, COMPATIBILITY_TIMEOUT),
+        )
     except TimeoutError:
         raise ContextualFailure("generation_timeout") from None
     except (ValueError, RuntimeError, OSError) as error:

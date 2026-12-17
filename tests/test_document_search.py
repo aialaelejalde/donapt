@@ -11,6 +11,7 @@ from backend.document_search.collection import DocumentCollection, LegalReviewRe
 from backend.document_search.provenance import DocumentCandidate, discover_document_candidates
 from backend.integrations.processing_interruption import OperationCancelled, cancellation_scope
 from backend.integrations.public_web import PageResponse
+from backend.integrations.usage import AssessmentLimit
 from backend.legal_review.interpreter import WebReview
 
 
@@ -61,6 +62,16 @@ def test_identity_failure_history_does_not_leak_into_another_model_round():
     for status in ("mismatch", "not_confirmed"):
         assert documents.record_identity(record, DocumentIdentity(status, "Evidence reviewed.", [])) is None
         assert documents.identity_failures == ()
+
+
+def test_collection_resumes_the_query_interrupted_by_the_budget_limit():
+    candidate = DocumentCandidate("https://publisher.example/manual.pdf", PRIMARY, "observed_link")
+    find = Mock(side_effect=[[], AssessmentLimit(), [candidate]])
+    collection = DocumentCollection("Acme", "X100", lambda *_: ("first", "pending"), find)
+    with pytest.raises(AssessmentLimit):
+        collection.next_candidate()
+    assert collection.next_candidate().candidate == candidate
+    assert find.call_args_list == [call("first", "X100"), call("pending", "X100"), call("pending", "X100")]
 
 
 def test_retry_reuses_search_results_after_discovery_fails(monkeypatch):
