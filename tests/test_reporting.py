@@ -474,7 +474,12 @@ def test_pdf_preserves_text_links_and_page_numbers_across_pages(composed_report)
         assert "Assessment date: 12 Dec 2026" in combined
         assert electrical_text in combined
         assert "Mäkér / One" in combined
-        assert report.notice in combined
+        assert (
+            "This is a preliminary technical assessment. It does not replace professional inspection, "
+            "physical tests, or checks of the equipment's safety and operation. The assessment of "
+            "temperature, humidity, and altitude is based on geographic data for the selected location, "
+            "when available. Actual conditions at the healthcare facility may differ."
+        ) in combined
         assert long_identifier in combined.replace(" ", "").replace("\u200b", "")
         assert re.findall(r"Detail\d{4}\.", combined) == [f"Detail{index:04d}." for index in range(650)]
         assert {link["uri"] for page in document for link in page.get_links()} == {report.sources[0].url}

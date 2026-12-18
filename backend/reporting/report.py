@@ -14,7 +14,7 @@ _MAX_FINDING_ENUM_CHARACTERS = 15_000
 REPORT_NOTICE = (
     "This is a preliminary technical assessment. It does not replace professional inspection, "
     "physical tests, or checks of the equipment's safety and operation. The assessment of "
-    "temperature, humidity, and altitude is based on geographic data for the selected location. "
+    "temperature, humidity, and altitude is based on geographic data for the selected location, when available. "
     "Actual conditions at the healthcare facility may differ."
 )
 

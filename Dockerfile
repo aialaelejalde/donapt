@@ -29,6 +29,7 @@ RUN model_cache="$HF_HOME/hub/models--sentence-transformers--all-MiniLM-L6-v2" \
 
 FROM base AS runtime
 RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade libc6 libc-bin zlib1g libzstd1 \
     && apt-get install -y --no-install-recommends libgomp1 tesseract-ocr tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 12001 donapt \
