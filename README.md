@@ -1,7 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/donapt-logo.png">
-    <img src="docs/images/donapt-logo.png" alt="donapt logo" width="450">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/donapt-logo-light.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/donapt-logo-dark.png">
+    <img src="docs/images/donapt-logo-dark.png" alt="donapt logo" width="450">
   </picture>
 </p>
 
