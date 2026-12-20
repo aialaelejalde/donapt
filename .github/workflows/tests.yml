@@ -1,0 +1,95 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
+      MINILM_REVISION: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgomp1 tesseract-ocr tesseract-ocr-eng
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt ".[dev]"
+      - name: Configure MiniLM cache directory
+        run: echo "HF_HOME=$RUNNER_TEMP/huggingface" >> "$GITHUB_ENV"
+      - name: Cache the public MiniLM snapshot
+        id: minilm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.HF_HOME }}/hub/models--sentence-transformers--all-MiniLM-L6-v2
+          key: minilm-${{ runner.os }}-${{ env.MINILM_REVISION }}
+      - name: Prepare MiniLM before disabling network access
+        if: steps.minilm-cache.outputs.cache-hit != 'true'
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from huggingface_hub import snapshot_download
+
+          revision = os.environ["MINILM_REVISION"]
+          snapshot = Path(snapshot_download(
+              "sentence-transformers/all-MiniLM-L6-v2",
+              revision=revision,
+              allow_patterns=["*.json", "model.safetensors", "vocab.txt", "README.md"],
+              token=False,
+          ))
+          refs = snapshot.parent.parent / "refs"
+          refs.mkdir(exist_ok=True)
+          (refs / "main").write_text(revision + "\n", encoding="ascii")
+          PY
+      - name: Verify the installed package outside the checkout
+        run: |
+          python -m pip check
+          cd "$RUNNER_TEMP"
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            "$(command -v python)" -I - <<'PY'
+          from pathlib import Path
+
+          import backend
+          from backend.workflow.run import AssessmentWorkflow
+
+          backend_dir = Path(backend.__file__).parent
+          for name in (
+              "document_identity/prompts/document_identity.txt",
+              "legal_review/prompts/legal_review_web.txt",
+              "legal_review/prompts/legal_review_pdf.txt",
+              "technical_extraction/prompts/technical_extraction.txt",
+          ):
+              assert (backend_dir / name).read_text(encoding="utf-8").strip(), name
+          assert AssessmentWorkflow("Test", "X100").model == "X100"
+          PY
+      - name: Run tests without network access
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env -i HOME="$HOME" PATH="$PATH" HF_HOME="$HF_HOME" \
+            HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DONAPT_TEST_MINILM=1 \
+            "$(command -v python)" -m pytest -ra
